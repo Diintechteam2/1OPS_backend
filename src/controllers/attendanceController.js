@@ -4,6 +4,7 @@ const WFHRequest = require('../models/WFHRequest');
 const Client = require('../models/Client');
 const { getTodayString } = require('../utils/dateHelpers');
 const sendResponse = require('../utils/sendResponse');
+const { uploadToR2, resolveAttendanceSelfies } = require('../utils/r2Helper');
 const https = require('https');
 
 // Helper to reverse geocode Lat/Lng to Address Name using Google Maps Geocoding API
@@ -59,6 +60,9 @@ function calculateDistance(lat1, lon1, lat2, lon2) {
 exports.markIn = async (req, res, next) => {
   try {
     const { checkInLat, checkInLng, type = 'office' } = req.body;
+    if (!req.file) {
+      return sendResponse(res, 400, false, 'A live selfie photo is required for check-in.');
+    }
     const todayStr = getTodayString();
     
     // Check if attendance already marked
@@ -126,11 +130,16 @@ exports.markIn = async (req, res, next) => {
       }
     }
 
-    // Get location address name via reverse geocoding
-    let locationName = '';
-    if (checkInLat && checkInLng) {
-      locationName = await reverseGeocode(parseFloat(checkInLat), parseFloat(checkInLng));
-    }
+    // Run reverse geocoding and selfie upload to R2 in parallel
+    const ext = req.file.mimetype === 'image/png' ? 'png' : req.file.mimetype === 'image/webp' ? 'webp' : 'jpg';
+    const selfieKey = `attendance/${req.clientId}/${req.user._id}/${todayStr}-in-${Date.now()}.${ext}`;
+
+    const [locationName] = await Promise.all([
+      checkInLat && checkInLng
+        ? reverseGeocode(parseFloat(checkInLat), parseFloat(checkInLng))
+        : Promise.resolve(''),
+      uploadToR2(req.file.buffer, selfieKey, req.file.mimetype),
+    ]);
 
     attendance = await Attendance.create({
       userId: req.user._id,
@@ -140,12 +149,14 @@ exports.markIn = async (req, res, next) => {
       checkInLat,
       checkInLng,
       checkInLocationName: locationName,
+      checkInSelfie: selfieKey,
       type: resolvedType,
       status: resolvedStatus,
       isMarked: true
     });
 
-    return sendResponse(res, 201, true, 'Log-in recorded successfully', attendance);
+    const resolvedAttendance = await resolveAttendanceSelfies(attendance);
+    return sendResponse(res, 201, true, 'Log-in recorded successfully', resolvedAttendance);
   } catch (error) {
     next(error);
   }
@@ -155,6 +166,9 @@ exports.markIn = async (req, res, next) => {
 exports.markOut = async (req, res, next) => {
   try {
     const { checkOutLat, checkOutLng } = req.body;
+    if (!req.file) {
+      return sendResponse(res, 400, false, 'A live selfie photo is required for check-out.');
+    }
     const todayStr = getTodayString();
 
     const attendance = await Attendance.findOne({ userId: req.user._id, clientId: req.clientId, date: todayStr });
@@ -187,8 +201,22 @@ exports.markOut = async (req, res, next) => {
       }
     }
 
+    const ext = req.file.mimetype === 'image/png' ? 'png' : req.file.mimetype === 'image/webp' ? 'webp' : 'jpg';
+    const selfieKey = `attendance/${req.clientId}/${req.user._id}/${todayStr}-out-${Date.now()}.${ext}`;
+
+    // Run reverse geocoding and selfie upload to R2 in parallel
+    const [outLocationName] = await Promise.all([
+      checkOutLat && checkOutLng
+        ? reverseGeocode(parseFloat(checkOutLat), parseFloat(checkOutLng))
+        : Promise.resolve(''),
+      uploadToR2(req.file.buffer, selfieKey, req.file.mimetype),
+    ]);
+
+    attendance.checkOutLocationName = outLocationName;
+    attendance.checkOutSelfie = selfieKey;
     await attendance.save();
-    return sendResponse(res, 200, true, 'Log-out recorded successfully', attendance);
+    const resolvedAttendance = await resolveAttendanceSelfies(attendance);
+    return sendResponse(res, 200, true, 'Log-out recorded successfully', resolvedAttendance);
   } catch (error) {
     next(error);
   }
@@ -199,7 +227,8 @@ exports.getTodayAttendance = async (req, res, next) => {
   try {
     const todayStr = getTodayString();
     const attendance = await Attendance.findOne({ userId: req.user._id, clientId: req.clientId, date: todayStr });
-    return sendResponse(res, 200, true, 'Today attendance record fetched', attendance);
+    const resolvedAttendance = await resolveAttendanceSelfies(attendance);
+    return sendResponse(res, 200, true, 'Today attendance record fetched', resolvedAttendance);
   } catch (error) {
     next(error);
   }
@@ -223,7 +252,8 @@ exports.getHistory = async (req, res, next) => {
       date: { $regex: new RegExp(`^${prefix}`) }
     }).sort({ date: -1 });
 
-    return sendResponse(res, 200, true, 'Attendance history fetched', history);
+    const resolvedHistory = await Promise.all(history.map(resolveAttendanceSelfies));
+    return sendResponse(res, 200, true, 'Attendance history fetched', resolvedHistory);
   } catch (error) {
     next(error);
   }

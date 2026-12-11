@@ -23,6 +23,10 @@ const userSchema = new mongoose.Schema(
     profileImageUrl: {
       type: String,
     },
+    profileImageKey: {
+      type: String,
+      default: '',
+    },
     role: {
       type: String,
       enum: ['employee', 'admin', 'hr'],

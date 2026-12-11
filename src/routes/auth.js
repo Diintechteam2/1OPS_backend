@@ -2,6 +2,7 @@ const express = require('express');
 const passport = require('passport');
 const authController = require('../controllers/authController');
 const authMiddleware = require('../middleware/auth');
+const { profilePhotoUpload } = require('../middleware/imageUpload');
 
 const flatRouter = express.Router();
 const scopedRouter = express.Router({ mergeParams: true });
@@ -33,6 +34,12 @@ flatRouter.get('/clients', authController.getActiveClients);
 // Get system metadata constants (public)
 flatRouter.get('/metadata', authController.getMetadata);
 
+// Flat fallback routes for /api/auth/me and /api/auth/logout (when clientSlug is not in URL)
+flatRouter.get('/me', authMiddleware, authController.getMe);
+flatRouter.put('/me/profile-photo', authMiddleware, profilePhotoUpload.single('photo'), authController.uploadProfilePhoto);
+flatRouter.delete('/me/profile-photo', authMiddleware, authController.deleteProfilePhoto);
+flatRouter.post('/logout', authMiddleware, authController.logout);
+
 
 // === Scoped Auth Routes (mounted on /api/:clientSlug/auth) ===
 
@@ -57,6 +64,8 @@ scopedRouter.post('/logout', authMiddleware, authController.logout);
 
 // Current User Details
 scopedRouter.get('/me', authMiddleware, authController.getMe);
+scopedRouter.put('/me/profile-photo', authMiddleware, profilePhotoUpload.single('photo'), authController.uploadProfilePhoto);
+scopedRouter.delete('/me/profile-photo', authMiddleware, authController.deleteProfilePhoto);
 
 module.exports = {
   flatRouter,

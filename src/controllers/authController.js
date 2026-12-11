@@ -5,6 +5,12 @@ const Client = require('../models/Client');
 const SuperAdmin = require('../models/SuperAdmin');
 const PlatformAdmin = require('../models/PlatformAdmin');
 const sendResponse = require('../utils/sendResponse');
+const {
+  uploadToR2,
+  deleteFromR2,
+  getInlineUrlFromR2,
+  resolveUserProfilePhoto,
+} = require('../utils/r2Helper');
 
 // Generate JWT for a regular User (employee/admin/hr)
 const generateToken = (user) => {
@@ -62,7 +68,65 @@ exports.getActiveClients = async (req, res, next) => {
 exports.getMe = async (req, res, next) => {
   try {
     const user = await User.findById(req.user._id).populate('clientId', 'slug companyName');
-    return sendResponse(res, 200, true, 'User profile fetched successfully', user);
+    const resolvedUser = await resolveUserProfilePhoto(user);
+    return sendResponse(res, 200, true, 'User profile fetched successfully', resolvedUser);
+  } catch (error) {
+    next(error);
+  }
+};
+
+// Upload or update current user's profile photo
+exports.uploadProfilePhoto = async (req, res, next) => {
+  try {
+    if (!req.file) {
+      return sendResponse(res, 400, false, 'Please select an image file to upload.');
+    }
+
+    const user = await User.findById(req.user._id).populate('clientId', 'slug companyName');
+    if (!user) {
+      return sendResponse(res, 404, false, 'User not found.');
+    }
+
+    const ext = req.file.mimetype === 'image/png' ? 'png' : req.file.mimetype === 'image/webp' ? 'webp' : 'jpg';
+    const clientFolder = user.clientId ? (user.clientId._id || user.clientId).toString() : 'global';
+    const fileKey = `profiles/${clientFolder}/${user._id}-${Date.now()}.${ext}`;
+
+    await uploadToR2(req.file.buffer, fileKey, req.file.mimetype);
+
+    const oldKey = user.profileImageKey;
+    user.profileImageKey = fileKey;
+    user.profileImageUrl = '';
+    await user.save();
+
+    if (oldKey && oldKey !== fileKey) {
+      deleteFromR2(oldKey).catch((err) => console.error('Failed to delete old profile photo from R2:', err.message));
+    }
+
+    const resolvedUser = await resolveUserProfilePhoto(user);
+    return sendResponse(res, 200, true, 'Profile photo updated successfully.', resolvedUser);
+  } catch (error) {
+    next(error);
+  }
+};
+
+// Delete current user's profile photo
+exports.deleteProfilePhoto = async (req, res, next) => {
+  try {
+    const user = await User.findById(req.user._id).populate('clientId', 'slug companyName');
+    if (!user) {
+      return sendResponse(res, 404, false, 'User not found.');
+    }
+
+    if (user.profileImageKey) {
+      await deleteFromR2(user.profileImageKey);
+    }
+
+    user.profileImageKey = '';
+    user.profileImageUrl = '';
+    await user.save();
+
+    const resolvedUser = await resolveUserProfilePhoto(user);
+    return sendResponse(res, 200, true, 'Profile photo deleted successfully.', resolvedUser);
   } catch (error) {
     next(error);
   }
@@ -222,6 +286,9 @@ exports.login = async (req, res, next) => {
     const token = generateToken(user);
     const finalClientSlug = user.clientId ? user.clientId.slug : null;
     const companyName = user.clientId ? user.clientId.companyName : null;
+    const resolvedProfileUrl = user.profileImageKey
+      ? await getInlineUrlFromR2(user.profileImageKey).catch(() => user.profileImageUrl || '')
+      : user.profileImageUrl;
 
     return sendResponse(res, 200, true, 'Login successful', {
       token,
@@ -234,7 +301,7 @@ exports.login = async (req, res, next) => {
         role: user.role,
         clientId: user.clientId ? user.clientId._id : null,
         employeeId: user.employeeId,
-        profileImageUrl: user.profileImageUrl,
+        profileImageUrl: resolvedProfileUrl,
       }
     });
   } catch (error) {

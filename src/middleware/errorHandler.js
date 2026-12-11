@@ -40,6 +40,15 @@ const errorHandler = (err, req, res, next) => {
     errorCode = 'UNAUTHORIZED';
   }
 
+  // Handle Multer File Upload Errors
+  if (err.name === 'MulterError') {
+    statusCode = 400;
+    errorCode = 'BAD_REQUEST';
+    if (err.code === 'LIMIT_FILE_SIZE') {
+      message = 'Uploaded image exceeds the maximum allowed size limit.';
+    }
+  }
+
   res.status(statusCode).json({
     success: false,
     message,

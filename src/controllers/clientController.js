@@ -6,10 +6,17 @@ const CorrectionRequest = require('../models/CorrectionRequest');
 const Feedback = require('../models/Feedback');
 const WorkReport = require('../models/WorkReport');
 const Policy = require('../models/Policy');
+const Notification = require('../models/Notification');
 const { getTodayString } = require('../utils/dateHelpers');
 const sendResponse = require('../utils/sendResponse');
 const bcrypt = require('bcryptjs');
 const { sendNotification } = require('../utils/notificationHelper');
+const {
+  uploadToR2,
+  deleteFromR2,
+  resolveUserProfilePhoto,
+  resolveAttendanceSelfies,
+} = require('../utils/r2Helper');
 
 // === EMPLOYEE MANAGEMENT ===
 
@@ -18,12 +25,17 @@ exports.getEmployees = async (req, res, next) => {
     const page = parseInt(req.query.page, 10) || 1;
     const limit = parseInt(req.query.limit, 10) || 10;
     const skip = (page - 1) * limit;
-    const { search, department } = req.query;
+    const { search, department, status } = req.query;
 
     // Always filter by clientId for data isolation
     const query = { clientId: req.clientId };
     if (department) {
       query.department = department;
+    }
+    if (status === 'active') {
+      query.isActive = true;
+    } else if (status === 'inactive') {
+      query.isActive = false;
     }
 
     if (search) {
@@ -40,8 +52,10 @@ exports.getEmployees = async (req, res, next) => {
       .skip(skip)
       .limit(limit);
 
+    const resolvedEmployees = await Promise.all(employees.map(resolveUserProfilePhoto));
+
     return sendResponse(res, 200, true, 'Employees fetched successfully', {
-      employees,
+      employees: resolvedEmployees,
       pagination: {
         total,
         page,
@@ -60,7 +74,8 @@ exports.getEmployeeById = async (req, res, next) => {
     if (!employee) {
       return sendResponse(res, 404, false, 'Employee not found');
     }
-    return sendResponse(res, 200, true, 'Employee details fetched', employee);
+    const resolvedEmployee = await resolveUserProfilePhoto(employee);
+    return sendResponse(res, 200, true, 'Employee details fetched', resolvedEmployee);
   } catch (error) {
     next(error);
   }
@@ -137,6 +152,142 @@ exports.deactivateEmployee = async (req, res, next) => {
     await employee.save();
     
     return sendResponse(res, 200, true, 'Employee deactivated successfully', employee);
+  } catch (error) {
+    next(error);
+  }
+};
+
+exports.activateEmployee = async (req, res, next) => {
+  try {
+    const employee = await User.findOne({ _id: req.params.id, clientId: req.clientId });
+    if (!employee) {
+      return sendResponse(res, 404, false, 'Employee not found');
+    }
+
+    if (req.user.role === 'hr' && (employee.role === 'admin' || employee.role === 'hr')) {
+      return sendResponse(res, 403, false, 'Access denied. HR cannot activate an Admin or HR.');
+    }
+
+    employee.isActive = true;
+    await employee.save();
+
+    return sendResponse(res, 200, true, 'Employee activated successfully', employee);
+  } catch (error) {
+    next(error);
+  }
+};
+
+exports.deleteEmployeePermanently = async (req, res, next) => {
+  try {
+    const employee = await User.findOne({ _id: req.params.id, clientId: req.clientId });
+    if (!employee) {
+      return sendResponse(res, 404, false, 'Employee not found');
+    }
+
+    if (employee._id.toString() === req.user._id.toString()) {
+      return sendResponse(res, 400, false, 'You cannot delete your own account.');
+    }
+
+    if (req.user.role === 'hr' && (employee.role === 'admin' || employee.role === 'hr')) {
+      return sendResponse(res, 403, false, 'Access denied. HR cannot delete an Admin or HR.');
+    }
+
+    // Collect all R2 keys (profile photo + all attendance check-in/out selfies)
+    const attendanceRecords = await Attendance.find(
+      { userId: employee._id, clientId: req.clientId },
+      'checkInSelfie checkOutSelfie'
+    ).lean();
+
+    const r2Keys = [];
+    if (employee.profileImageKey) r2Keys.push(employee.profileImageKey);
+    attendanceRecords.forEach((rec) => {
+      if (rec.checkInSelfie) r2Keys.push(rec.checkInSelfie);
+      if (rec.checkOutSelfie) r2Keys.push(rec.checkOutSelfie);
+    });
+
+    if (r2Keys.length > 0) {
+      await Promise.allSettled(r2Keys.map((key) => deleteFromR2(key)));
+    }
+
+    // Delete all employee-owned records from MongoDB
+    await Promise.all([
+      Attendance.deleteMany({ userId: employee._id, clientId: req.clientId }),
+      Leave.deleteMany({ userId: employee._id, clientId: req.clientId }),
+      WFHRequest.deleteMany({ userId: employee._id, clientId: req.clientId }),
+      CorrectionRequest.deleteMany({ userId: employee._id, clientId: req.clientId }),
+      Feedback.deleteMany({ userId: employee._id, clientId: req.clientId }),
+      WorkReport.deleteMany({ userId: employee._id, clientId: req.clientId }),
+      Notification.deleteMany({
+        clientId: req.clientId,
+        $or: [{ recipient: employee._id }, { sender: employee._id }],
+      }),
+    ]);
+
+    await User.deleteOne({ _id: employee._id, clientId: req.clientId });
+
+    return sendResponse(res, 200, true, 'Employee and all associated files/records permanently deleted.');
+  } catch (error) {
+    next(error);
+  }
+};
+
+exports.uploadEmployeeProfilePhoto = async (req, res, next) => {
+  try {
+    if (!req.file) {
+      return sendResponse(res, 400, false, 'Please select an image file to upload.');
+    }
+
+    const employee = await User.findOne({ _id: req.params.id, clientId: req.clientId });
+    if (!employee) {
+      return sendResponse(res, 404, false, 'Employee not found');
+    }
+
+    if (req.user.role === 'hr' && (employee.role === 'admin' || employee.role === 'hr') && req.user._id.toString() !== employee._id.toString()) {
+      return sendResponse(res, 403, false, 'Access denied. HR cannot update Admin or other HR details.');
+    }
+
+    const ext = req.file.mimetype === 'image/png' ? 'png' : req.file.mimetype === 'image/webp' ? 'webp' : 'jpg';
+    const fileKey = `profiles/${req.clientId}/${employee._id}-${Date.now()}.${ext}`;
+
+    await uploadToR2(req.file.buffer, fileKey, req.file.mimetype);
+
+    const oldKey = employee.profileImageKey;
+    employee.profileImageKey = fileKey;
+    employee.profileImageUrl = '';
+    await employee.save();
+
+    if (oldKey && oldKey !== fileKey) {
+      deleteFromR2(oldKey).catch((err) => console.error('Failed to delete old employee photo from R2:', err.message));
+    }
+
+    const resolvedEmployee = await resolveUserProfilePhoto(employee);
+    return sendResponse(res, 200, true, 'Employee profile photo updated successfully.', resolvedEmployee);
+  } catch (error) {
+    next(error);
+  }
+};
+
+exports.deleteEmployeeProfilePhoto = async (req, res, next) => {
+  try {
+    const employee = await User.findOne({ _id: req.params.id, clientId: req.clientId });
+    if (!employee) {
+      return sendResponse(res, 404, false, 'Employee not found');
+    }
+
+    if (req.user.role === 'hr' && (employee.role === 'admin' || employee.role === 'hr') && req.user._id.toString() !== employee._id.toString()) {
+      return sendResponse(res, 403, false, 'Access denied. HR cannot update Admin or other HR details.');
+    }
+
+    if (employee.profileImageKey) {
+      await deleteFromR2(employee.profileImageKey);
+    }
+
+    employee.profileImageKey = '';
+    employee.profileImageUrl = '';
+    await employee.save();
+
+    const resolvedEmployee = await resolveUserProfilePhoto(employee);
+    return sendResponse(res, 200, true, 'Employee profile photo deleted from R2.', resolvedEmployee);
   } catch (error) {
     next(error);
   }
@@ -238,7 +389,7 @@ exports.getAllAttendance = async (req, res, next) => {
       if (userId) attendanceFilter.userId = userId;
 
       const records = await Attendance.find(attendanceFilter)
-        .populate('userId', 'name email employeeId department')
+        .populate('userId', 'name email employeeId department role')
         .sort({ date: -1 });
 
       const recordMap = {};
@@ -267,6 +418,7 @@ exports.getAllAttendance = async (req, res, next) => {
               email: emp.email,
               employeeId: emp.employeeId,
               department: emp.department,
+              role: emp.role,
               id: emp._id.toString()
             },
             clientId: req.clientId,
@@ -296,7 +448,8 @@ exports.getAllAttendance = async (req, res, next) => {
         return nameA.localeCompare(nameB);
       });
 
-      return sendResponse(res, 200, true, 'Attendance records fetched', mergedLogs);
+      const resolvedLogs = await Promise.all(mergedLogs.map(resolveAttendanceSelfies));
+      return sendResponse(res, 200, true, 'Attendance records fetched', resolvedLogs);
     } else {
       // Fallback if no date is provided
       const filter = { clientId: req.clientId };
@@ -304,11 +457,42 @@ exports.getAllAttendance = async (req, res, next) => {
       if (status) filter.status = status;
 
       const records = await Attendance.find(filter)
-        .populate('userId', 'name email employeeId department')
+        .populate('userId', 'name email employeeId department role')
         .sort({ date: -1 });
 
-      return sendResponse(res, 200, true, 'Attendance records fetched', records);
+      const resolvedRecords = await Promise.all(records.map(resolveAttendanceSelfies));
+      return sendResponse(res, 200, true, 'Attendance records fetched', resolvedRecords);
     }
+  } catch (error) {
+    next(error);
+  }
+};
+
+exports.deleteAttendanceSelfie = async (req, res, next) => {
+  try {
+    const { type = 'both' } = req.query; // 'in' | 'out' | 'both'
+    const attendance = await Attendance.findOne({ _id: req.params.id, clientId: req.clientId });
+    if (!attendance) {
+      return sendResponse(res, 404, false, 'Attendance record not found.');
+    }
+
+    const deletions = [];
+    if ((type === 'in' || type === 'both') && attendance.checkInSelfie) {
+      deletions.push(deleteFromR2(attendance.checkInSelfie));
+      attendance.checkInSelfie = '';
+    }
+    if ((type === 'out' || type === 'both') && attendance.checkOutSelfie) {
+      deletions.push(deleteFromR2(attendance.checkOutSelfie));
+      attendance.checkOutSelfie = '';
+    }
+
+    if (deletions.length > 0) {
+      await Promise.allSettled(deletions);
+      await attendance.save();
+    }
+
+    const resolvedAttendance = await resolveAttendanceSelfies(attendance);
+    return sendResponse(res, 200, true, 'Attendance selfie deleted from R2.', resolvedAttendance);
   } catch (error) {
     next(error);
   }
@@ -1061,7 +1245,8 @@ exports.getAdminStats = async (req, res, next) => {
       if (a.status === 'half-day') halfDayCount++;
     });
 
-    const presentSum = presentCount + lateCount + halfDayCount;
+    const officePresent = presentCount + lateCount + halfDayCount;
+    const totalPresent = officePresent + wfhCount;
 
     // Pending requests counters
     const pendingLeaves = await Leave.countDocuments({ clientId: req.clientId, status: 'pending' });
@@ -1074,8 +1259,9 @@ exports.getAdminStats = async (req, res, next) => {
     return sendResponse(res, 200, true, 'Admin stats fetched', {
       totalEmployees: activeEmployeesCount,
       todayStats: {
-        present: presentSum,
-        absent: Math.max(0, activeEmployeesCount - (presentSum + wfhCount + leaveCount)),
+        present: totalPresent,
+        officePresent,
+        absent: Math.max(0, activeEmployeesCount - (totalPresent + leaveCount)),
         wfh: wfhCount,
         leave: leaveCount
       },

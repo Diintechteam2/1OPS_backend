@@ -49,6 +49,18 @@ const attendanceSchema = new mongoose.Schema(
       type: String,
       default: '',
     },
+    checkOutLocationName: {
+      type: String,
+      default: '',
+    },
+    checkInSelfie: {
+      type: String,
+      default: '',
+    },
+    checkOutSelfie: {
+      type: String,
+      default: '',
+    },
     status: {
       type: String,
       enum: ['present', 'absent', 'late', 'half-day', 'leave', 'wfh'],

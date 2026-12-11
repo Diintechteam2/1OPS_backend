@@ -34,14 +34,26 @@ configureGoogleOAuth();
 
 const clientUrl = process.env.CLIENT_URL || 'http://localhost:3000';
 const adminUrl = process.env.ADMIN_URL || 'http://localhost:3001';
+const allowedOrigins = Array.from(
+  new Set([clientUrl, adminUrl, 'http://localhost:3000', 'http://127.0.0.1:3000'].filter(Boolean))
+);
 
 app.use(cors({
-  origin: [clientUrl, adminUrl],
+  origin: allowedOrigins,
   credentials: true
 }));
 app.use(express.json());
 app.use(morgan('dev'));
 app.use(passport.initialize());
+
+// === Health Check Routes (for UptimeRobot / Load Balancers) ===
+app.get(['/health', '/api/health'], (req, res) => {
+  res.status(200).json({
+    success: true,
+    status: 'ok',
+    uptime: Math.floor(process.uptime()),
+  });
+});
 
 // === Public Auth Routes ===
 app.use('/api/auth', authRoutes.flatRouter);

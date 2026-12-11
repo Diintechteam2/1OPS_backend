@@ -4,6 +4,7 @@ const authMiddleware = require('../middleware/auth');
 const adminOnlyMiddleware = require('../middleware/adminOnly');
 const clientSlugVerification = require('../middleware/clientSlugVerification');
 const leavePolicyController = require('../controllers/leavePolicyController');
+const { profilePhotoUpload } = require('../middleware/imageUpload');
 const router = express.Router({ mergeParams: true });
 
 router.use(authMiddleware, clientSlugVerification, adminOnlyMiddleware);
@@ -13,13 +14,19 @@ router.get('/employees', clientController.getEmployees);
 router.get('/employees/:id', clientController.getEmployeeById);
 router.post('/employees', clientController.onboardEmployee);
 router.put('/employees/:id', clientController.updateEmployee);
+router.put('/employees/:id/activate', clientController.activateEmployee);
+router.put('/employees/:id/deactivate', clientController.deactivateEmployee);
 router.delete('/employees/:id', clientController.deactivateEmployee);
+router.delete('/employees/:id/permanent', clientController.deleteEmployeePermanently);
+router.put('/employees/:id/profile-photo', profilePhotoUpload.single('photo'), clientController.uploadEmployeeProfilePhoto);
+router.delete('/employees/:id/profile-photo', clientController.deleteEmployeeProfilePhoto);
 
 // Attendance Management
 router.get('/attendance', clientController.getAllAttendance);
 router.get('/attendance/report', clientController.getAttendanceReport);
 router.get('/attendance/employee-summary/:userId', clientController.getEmployeeAttendanceSummary);
 router.put('/attendance/:id', clientController.correctAttendance);
+router.delete('/attendance/:id/selfie', clientController.deleteAttendanceSelfie);
 
 // Leave Management
 router.get('/leaves', clientController.getAllLeaves);
