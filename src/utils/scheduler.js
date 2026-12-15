@@ -2,95 +2,137 @@ const User = require('../models/User');
 const Attendance = require('../models/Attendance');
 const Leave = require('../models/Leave');
 const WFHRequest = require('../models/WFHRequest');
+const Notification = require('../models/Notification');
 const { getTodayString } = require('./dateHelpers');
 const { sendNotification } = require('./notificationHelper');
 
-// Scan and trigger notifications for absent or missing attendance employees
-const runAttendanceAlerts = async () => {
+let lastRunSlot = '';
+
+// Scan and trigger notifications for missing attendance / absent employees
+const runAttendanceAlerts = async (mode = 'morning') => {
   try {
     const todayStr = getTodayString(); // 'YYYY-MM-DD' in Asia/Kolkata
     const now = new Date();
+    const istTime = new Date(now.getTime() + 5.5 * 60 * 60 * 1000);
+    const istDayOfWeek = istTime.getUTCDay(); // 0 (Sun) .. 6 (Sat)
 
-    // Fetch all active employees
+    // IST day bounds in UTC for Leave / WFH / Notification deduplication
+    const startOfIstDay = new Date(`${todayStr}T00:00:00+05:30`);
+    const endOfIstDay = new Date(`${todayStr}T23:59:59.999+05:30`);
+
     const employees = await User.find({ role: 'employee', isActive: true });
-    
-    for (const emp of employees) {
-      // 1. Check if employee already marked attendance today
-      const attendance = await Attendance.findOne({ userId: emp._id, date: todayStr });
-      if (attendance) continue; // Already clocked in or marked today, skip
 
-      // 2. Check if employee has an approved leave today
+    for (const emp of employees) {
+      // 1. Skip employee's configured weekend days (defaults to Sunday [0])
+      const empWeekends = Array.isArray(emp.weekends) && emp.weekends.length > 0 ? emp.weekends : [0];
+      if (empWeekends.includes(istDayOfWeek)) continue;
+
+      // 2. Check if employee already marked attendance today (skip unless explicitly marked absent)
+      const attendance = await Attendance.findOne({ userId: emp._id, date: todayStr });
+      if (attendance && attendance.status !== 'absent') continue;
+
+      // 3. Check if employee has an approved leave today
       const approvedLeave = await Leave.findOne({
         userId: emp._id,
         status: 'approved',
-        fromDate: { $lte: now },
-        toDate: { $gte: now }
+        fromDate: { $lte: endOfIstDay },
+        toDate: { $gte: startOfIstDay },
       });
-      if (approvedLeave) continue; // On approved leave, skip
+      if (approvedLeave) continue;
 
-      // 3. Check if employee has an approved WFH today
-      const startOfDay = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-      const endOfDay = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999);
+      // 4. Check if employee has an approved WFH today
       const approvedWfh = await WFHRequest.findOne({
         userId: emp._id,
         status: 'approved',
         $or: [
-          { date: { $gte: startOfDay, $lte: endOfDay } },
-          { fromDate: { $lte: now }, toDate: { $gte: now } }
-        ]
+          { date: { $gte: startOfIstDay, $lte: endOfIstDay } },
+          { fromDate: { $lte: endOfIstDay }, toDate: { $gte: startOfIstDay } },
+        ],
       });
-      if (approvedWfh) continue; // On approved WFH, skip
+      if (approvedWfh) continue;
 
-      // Send reminder to employee
-      sendNotification({
-        clientId: emp.clientId,
-        recipient: emp._id,
-        title: 'Attendance Reminder',
-        message: "You haven't marked your attendance yet today. Please log in.",
-        type: 'reminder',
-        link: '/attendance'
-      });
+      if (mode === 'evening') {
+        // Avoid duplicate absent alert if already notified today (e.g. manually marked absent)
+        const alreadyNotifiedAbsent = await Notification.exists({
+          recipient: emp._id,
+          title: 'Marked Absent Today',
+          createdAt: { $gte: startOfIstDay },
+        });
 
-      // Send alert to Admin/HR of the company that this employee is absent
-      sendNotification({
-        clientId: emp.clientId,
-        recipientRoles: ['admin', 'hr'],
-        title: 'Employee Absent Alert',
-        message: `${emp.name} (ID: ${emp.employeeId || 'N/A'}) is absent today.`,
-        type: 'alert',
-        link: `/client/attendance?date=${todayStr}`
-      });
+        if (!alreadyNotifiedAbsent) {
+          await sendNotification({
+            clientId: emp.clientId,
+            recipient: emp._id,
+            title: 'Marked Absent Today',
+            message: `You haven't marked attendance for ${todayStr} and are marked Absent. Submit a correction request if this was a mistake.`,
+            type: 'alert',
+            link: '/correction/request',
+          });
+        }
+
+        await sendNotification({
+          clientId: emp.clientId,
+          recipientRoles: ['admin', 'hr'],
+          title: 'Employee Absent Alert',
+          message: `${emp.name} (ID: ${emp.employeeId || 'N/A'}) is absent today (${todayStr}).`,
+          type: 'alert',
+          link: `/client/attendance?date=${todayStr}`,
+        });
+      } else {
+        await sendNotification({
+          clientId: emp.clientId,
+          recipient: emp._id,
+          title: 'Attendance Reminder',
+          message: "You haven't marked your attendance yet today. Please clock in.",
+          type: 'reminder',
+          link: '/attendance',
+        });
+
+        await sendNotification({
+          clientId: emp.clientId,
+          recipientRoles: ['admin', 'hr'],
+          title: 'Missing Check-In Alert',
+          message: `${emp.name} (ID: ${emp.employeeId || 'N/A'}) has not marked attendance yet today.`,
+          type: 'alert',
+          link: `/client/attendance?date=${todayStr}`,
+        });
+      }
     }
   } catch (error) {
     console.error('runAttendanceAlerts error:', error.message);
   }
 };
 
-// Start scheduler to run daily at 11:30 AM and 7:30 PM (Asia/Kolkata timezone)
+// Start scheduler to run daily at 11:30 AM (morning reminder) and 7:30 PM (evening absent alert) IST
 const startScheduler = () => {
   console.log('Daily Attendance Scheduler initialized successfully.');
-  
-  // Check every 60 seconds
+
   setInterval(async () => {
     try {
       const now = new Date();
-      // Shift by 5.5 hours to represent India Standard Time (IST)
-      const istTime = new Date(now.getTime() + (5.5 * 60 * 60 * 1000));
+      const istTime = new Date(now.getTime() + 5.5 * 60 * 60 * 1000);
       const hours = istTime.getUTCHours();
       const minutes = istTime.getUTCMinutes();
+      const todayStr = getTodayString();
 
-      // Trigger at 11:30 AM IST (hours === 11 && minutes === 30)
-      // Trigger at 7:30 PM IST (hours === 19 && minutes === 30)
-      if ((hours === 11 && minutes === 30) || (hours === 19 && minutes === 30)) {
-        console.log(`Scheduler triggered at ${hours}:${minutes} IST. Running attendance checks...`);
-        await runAttendanceAlerts();
+      let mode = null;
+      if (hours === 11 && minutes === 30) mode = 'morning';
+      if (hours === 19 && minutes === 30) mode = 'evening';
+
+      if (mode) {
+        const slotKey = `${todayStr}-${mode}`;
+        if (lastRunSlot === slotKey) return;
+        lastRunSlot = slotKey;
+        console.log(`Scheduler triggered (${mode}) at ${hours}:${minutes} IST. Running attendance checks...`);
+        await runAttendanceAlerts(mode);
       }
     } catch (e) {
       console.error('Scheduler interval loop error:', e.message);
     }
-  }, 60000);
+  }, 30000);
 };
 
 module.exports = {
-  startScheduler
+  startScheduler,
+  runAttendanceAlerts,
 };

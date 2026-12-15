@@ -15,6 +15,10 @@ const policySchema = new mongoose.Schema(
       enum: ['policy', 'announcement', 'handbook'],
       required: true,
     },
+    targetDepartments: {
+      type: [String],
+      default: ['all'],
+    },
     isActive: {
       type: Boolean,
       default: true,

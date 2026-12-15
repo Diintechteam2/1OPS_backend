@@ -3,6 +3,7 @@ const ProjectLog = require('../models/ProjectLog');
 const cryptoHelper = require('../utils/cryptoHelper');
 const r2Helper = require('../utils/r2Helper');
 const sendResponse = require('../utils/sendResponse');
+const { sendNotification } = require('../utils/notificationHelper');
 
 // Log action helper
 const logProjectAction = async (projectId, userId, actionText) => {
@@ -272,6 +273,11 @@ exports.assignMembers = async (req, res, next) => {
     }
 
     const newMembers = typeof members === 'string' ? JSON.parse(members) : members;
+    const prevMemberSet = new Set((project.members || []).map((m) => String(m)));
+    const addedMembers = Array.isArray(newMembers)
+      ? newMembers.filter((m) => !prevMemberSet.has(String(m)))
+      : [];
+
     project.members = newMembers;
     await project.save();
 
@@ -280,6 +286,18 @@ exports.assignMembers = async (req, res, next) => {
       req.user._id,
       `Team members assignment list updated by Admin/HR: ${req.user.name}`
     );
+
+    if (addedMembers.length > 0) {
+      await sendNotification({
+        recipients: addedMembers,
+        sender: req.user._id,
+        clientId: req.clientId,
+        title: `Assigned to Project: ${project.name}`,
+        message: `You have been added to project '${project.name}'.`,
+        type: 'task',
+        link: `/projects/${project._id}`,
+      });
+    }
 
     return sendResponse(res, 200, true, 'Team members assigned successfully', project);
   } catch (error) {

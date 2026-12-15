@@ -39,6 +39,10 @@ const userSchema = new mongoose.Schema(
       type: String,
       default: '',
     },
+    customModules: {
+      type: [String],
+      default: [],
+    },
     designation: {
       type: String,
       default: '',

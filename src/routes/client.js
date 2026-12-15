@@ -4,6 +4,7 @@ const authMiddleware = require('../middleware/auth');
 const adminOnlyMiddleware = require('../middleware/adminOnly');
 const clientSlugVerification = require('../middleware/clientSlugVerification');
 const leavePolicyController = require('../controllers/leavePolicyController');
+const leadController = require('../controllers/leadController');
 const { profilePhotoUpload } = require('../middleware/imageUpload');
 const router = express.Router({ mergeParams: true });
 
@@ -56,6 +57,9 @@ router.put('/feedbacks/:id/resolve', clientController.resolveFeedback);
 
 // Work Reports
 router.get('/work-reports', clientController.getAllWorkReports);
+
+// Calling Leads (Admin/HR View)
+router.get('/leads', leadController.getAllLeads);
 
 // Policy Management
 router.get('/policy', clientController.getPolicies);

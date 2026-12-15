@@ -5,6 +5,7 @@ const Client = require('../models/Client');
 const SuperAdmin = require('../models/SuperAdmin');
 const PlatformAdmin = require('../models/PlatformAdmin');
 const sendResponse = require('../utils/sendResponse');
+const { normalizeDepartment, resolveAllowedModules } = require('../utils/departmentConfig');
 const {
   uploadToR2,
   deleteFromR2,
@@ -69,7 +70,10 @@ exports.getMe = async (req, res, next) => {
   try {
     const user = await User.findById(req.user._id).populate('clientId', 'slug companyName');
     const resolvedUser = await resolveUserProfilePhoto(user);
-    return sendResponse(res, 200, true, 'User profile fetched successfully', resolvedUser);
+    const plainUser = resolvedUser && typeof resolvedUser.toObject === 'function' ? resolvedUser.toObject() : { ...resolvedUser };
+    plainUser.departmentKey = normalizeDepartment(user.department);
+    plainUser.allowedModules = resolveAllowedModules(user);
+    return sendResponse(res, 200, true, 'User profile fetched successfully', plainUser);
   } catch (error) {
     next(error);
   }
@@ -299,6 +303,9 @@ exports.login = async (req, res, next) => {
         name: user.name,
         email: user.email,
         role: user.role,
+        department: user.department,
+        departmentKey: normalizeDepartment(user.department),
+        allowedModules: resolveAllowedModules(user),
         clientId: user.clientId ? user.clientId._id : null,
         employeeId: user.employeeId,
         profileImageUrl: resolvedProfileUrl,
@@ -380,7 +387,7 @@ exports.getMetadata = (req, res) => {
     message: 'System metadata fetched successfully',
     data: {
       roles: ['employee', 'hr', 'admin'],
-      departments: ['Engineering', 'HR', 'Sales', 'Design', 'Operations'],
+      departments: ['Engineering', 'HR', 'Sales', 'Video Editing', 'Design', 'Operations'],
       designations: {
         'Engineering': [
           'Full Stack Developer',

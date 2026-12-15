@@ -11,6 +11,7 @@ const { getTodayString } = require('../utils/dateHelpers');
 const sendResponse = require('../utils/sendResponse');
 const bcrypt = require('bcryptjs');
 const { sendNotification } = require('../utils/notificationHelper');
+const { normalizeDepartment } = require('../utils/departmentConfig');
 const {
   uploadToR2,
   deleteFromR2,
@@ -87,7 +88,7 @@ exports.updateEmployee = async (req, res, next) => {
       name, role, department, designation, phone, joiningDate, isActive,
       aadhaar, pan, temporaryAddress, permanentAddress, localGuardianPhone,
       reportingManagerName, reportingManagerEmail, reportingManagerPhone,
-      password, workMode, weekends
+      password, workMode, weekends, customModules
     } = req.body;
     
     const employee = await User.findOne({ _id: req.params.id, clientId: req.clientId });
@@ -123,6 +124,7 @@ exports.updateEmployee = async (req, res, next) => {
     if (reportingManagerPhone !== undefined) employee.reportingManagerPhone = reportingManagerPhone;
     if (workMode !== undefined) employee.workMode = workMode;
     if (weekends !== undefined) employee.weekends = weekends;
+    if (customModules !== undefined) employee.customModules = Array.isArray(customModules) ? customModules : [];
 
     if (password !== undefined && password.trim() !== '') {
       const salt = await bcrypt.genSalt(10);
@@ -644,6 +646,20 @@ exports.correctAttendance = async (req, res, next) => {
     attendance.isMarked = true;
 
     await attendance.save();
+
+    if (attendance.status === 'absent') {
+      const todayStr = getTodayString();
+      await sendNotification({
+        recipient: attendance.userId,
+        sender: req.user._id,
+        clientId: req.clientId,
+        title: attendance.date === todayStr ? 'Marked Absent Today' : 'Attendance Marked Absent',
+        message: `Your attendance for ${attendance.date} has been marked as Absent. Submit a correction request if this was a mistake.`,
+        type: 'alert',
+        link: '/correction/request',
+      });
+    }
+
     return sendResponse(res, 200, true, 'Attendance record corrected successfully', attendance);
   } catch (error) {
     next(error);
@@ -1107,12 +1123,27 @@ exports.replyFeedback = async (req, res, next) => {
       return sendResponse(res, 404, false, 'Feedback not found');
     }
 
+    if (feedback.status === 'resolved') {
+      return sendResponse(res, 400, false, 'This grievance is already resolved and is read-only.');
+    }
+
     feedback.adminReply = adminReply;
     feedback.repliedBy = req.user._id;
     feedback.repliedAt = new Date();
-    feedback.status = 'in-review';
+    feedback.status = req.body.resolve ? 'resolved' : 'in-review';
 
     await feedback.save();
+
+    await sendNotification({
+      recipient: feedback.userId,
+      sender: req.user._id,
+      clientId: req.clientId,
+      title: feedback.status === 'resolved' ? 'Grievance Resolved' : 'HR Replied to Your Feedback',
+      message: `${feedback.subject}: ${adminReply.slice(0, 100)}`,
+      type: 'feedback',
+      link: '/feedback',
+    });
+
     return sendResponse(res, 200, true, 'Reply submitted, status set to in-review', feedback);
   } catch (error) {
     next(error);
@@ -1128,6 +1159,16 @@ exports.resolveFeedback = async (req, res, next) => {
 
     feedback.status = 'resolved';
     await feedback.save();
+
+    await sendNotification({
+      recipient: feedback.userId,
+      sender: req.user._id,
+      clientId: req.clientId,
+      title: 'Grievance Resolved',
+      message: `Your grievance '${feedback.subject}' has been marked as resolved.`,
+      type: 'feedback',
+      link: '/feedback',
+    });
 
     return sendResponse(res, 200, true, 'Feedback marked as resolved', feedback);
   } catch (error) {
@@ -1168,7 +1209,7 @@ exports.getPolicies = async (req, res, next) => {
 
 exports.createPolicy = async (req, res, next) => {
   try {
-    const { title, content, category, isActive = true } = req.body;
+    const { title, content, category, isActive = true, targetDepartments = ['all'] } = req.body;
     if (!title || !content || !category) {
       return sendResponse(res, 400, false, 'Title, content, and category are required.');
     }
@@ -1178,9 +1219,37 @@ exports.createPolicy = async (req, res, next) => {
       content,
       category,
       isActive,
+      targetDepartments: Array.isArray(targetDepartments) && targetDepartments.length > 0 ? targetDepartments : ['all'],
       createdBy: req.user._id,
       clientId: req.clientId,
     });
+
+    if (policy.isActive) {
+      const targets = policy.targetDepartments || ['all'];
+      const activeEmployees = await User.find({
+        clientId: req.clientId,
+        isActive: true,
+        role: 'employee',
+      }).select('_id department');
+
+      const recipientIds = targets.includes('all')
+        ? activeEmployees.map((e) => e._id)
+        : activeEmployees
+            .filter((e) => targets.includes(normalizeDepartment(e.department)))
+            .map((e) => e._id);
+
+      if (recipientIds.length > 0) {
+        await sendNotification({
+          recipients: recipientIds,
+          sender: req.user._id,
+          clientId: req.clientId,
+          title: `New ${category}: ${title}`,
+          message: content.slice(0, 120),
+          type: 'alert',
+          link: '/policies',
+        });
+      }
+    }
 
     return sendResponse(res, 201, true, 'Policy created successfully', policy);
   } catch (error) {
@@ -1190,7 +1259,7 @@ exports.createPolicy = async (req, res, next) => {
 
 exports.updatePolicy = async (req, res, next) => {
   try {
-    const { title, content, category, isActive } = req.body;
+    const { title, content, category, isActive, targetDepartments } = req.body;
     const policy = await Policy.findById(req.params.id);
     if (!policy) {
       return sendResponse(res, 404, false, 'Policy not found');
@@ -1200,6 +1269,9 @@ exports.updatePolicy = async (req, res, next) => {
     if (content !== undefined) policy.content = content;
     if (category !== undefined) policy.category = category;
     if (isActive !== undefined) policy.isActive = isActive;
+    if (targetDepartments !== undefined) {
+      policy.targetDepartments = Array.isArray(targetDepartments) && targetDepartments.length > 0 ? targetDepartments : ['all'];
+    }
 
     await policy.save();
     return sendResponse(res, 200, true, 'Policy updated successfully', policy);

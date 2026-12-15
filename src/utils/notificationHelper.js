@@ -2,29 +2,47 @@ const Notification = require('../models/Notification');
 const User = require('../models/User');
 const { messaging } = require('../config/firebase');
 
+const INVALID_FCM_ERROR_CODES = new Set([
+  'messaging/registration-token-not-registered',
+  'messaging/invalid-registration-token',
+]);
+
 /**
- * Utility to send notifications.
- * If recipient is provided, sends to that single user.
- * If recipientRoles is provided, finds all active users with those roles for the clientId and sends to all.
+ * Utility to send notifications (in-app DB + FCM push).
+ * Supports single `recipient`, an array of `recipients`, or `recipientRoles` scoped by `clientId`.
  */
-const sendNotification = async ({ recipient, sender, clientId, title, message, type, link, recipientRoles }) => {
+const sendNotification = async ({
+  recipient,
+  recipients: explicitRecipients,
+  sender,
+  clientId,
+  title,
+  message,
+  type,
+  link,
+  recipientRoles,
+}) => {
   try {
     let recipients = [];
-    
-    if (recipient) {
+
+    if (Array.isArray(explicitRecipients) && explicitRecipients.length > 0) {
+      recipients = explicitRecipients;
+    } else if (recipient) {
       recipients.push(recipient);
     } else if (recipientRoles && recipientRoles.length > 0 && clientId) {
       const targetUsers = await User.find({
         clientId,
         role: { $in: recipientRoles },
-        isActive: true
+        isActive: true,
       }).select('_id');
-      recipients = targetUsers.map(u => u._id);
+      recipients = targetUsers.map((u) => u._id);
     }
 
-    if (recipients.length === 0) return;
+    // Deduplicate recipient IDs
+    const uniqueRecipients = Array.from(new Set(recipients.map((id) => String(id))));
+    if (uniqueRecipients.length === 0) return;
 
-    const notificationDocs = recipients.map(rec => ({
+    const notificationDocs = uniqueRecipients.map((rec) => ({
       recipient: rec,
       sender: sender || null,
       clientId: clientId || null,
@@ -32,18 +50,18 @@ const sendNotification = async ({ recipient, sender, clientId, title, message, t
       message,
       type: type || 'alert',
       link: link || '',
-      isRead: false
+      isRead: false,
     }));
 
     await Notification.insertMany(notificationDocs);
 
     // Dynamic FCM Push Notifications Integration
     const usersWithTokens = await User.find({
-      _id: { $in: recipients },
-      fcmToken: { $ne: '', $exists: true }
-    }).select('fcmToken');
+      _id: { $in: uniqueRecipients },
+      fcmToken: { $ne: '', $exists: true },
+    }).select('_id fcmToken');
 
-    const fcmTokens = usersWithTokens.map(u => u.fcmToken);
+    const fcmTokens = usersWithTokens.map((u) => u.fcmToken).filter(Boolean);
 
     if (messaging && fcmTokens.length > 0) {
       try {
@@ -51,22 +69,36 @@ const sendNotification = async ({ recipient, sender, clientId, title, message, t
           tokens: fcmTokens,
           notification: {
             title,
-            body: message
+            body: message,
           },
           data: {
             type: type || 'alert',
-            link: link || ''
+            link: link || '',
           },
           android: {
             notification: {
               clickAction: 'FLUTTER_NOTIFICATION_CLICK',
-              sound: 'default'
-            }
-          }
+              sound: 'default',
+            },
+          },
         };
 
         const response = await messaging.sendEachForMulticast(payload);
         console.log(`FCM Multicast sent: ${response.successCount} sent. ${response.failureCount} failed.`);
+
+        // Clean up invalid/expired FCM tokens automatically
+        if (response.failureCount > 0 && Array.isArray(response.responses)) {
+          const staleUserIds = [];
+          response.responses.forEach((resp, idx) => {
+            if (!resp.success && resp.error && INVALID_FCM_ERROR_CODES.has(resp.error.code)) {
+              staleUserIds.push(usersWithTokens[idx]._id);
+            }
+          });
+          if (staleUserIds.length > 0) {
+            await User.updateMany({ _id: { $in: staleUserIds } }, { $set: { fcmToken: '' } });
+            console.log(`Cleared ${staleUserIds.length} stale FCM token(s).`);
+          }
+        }
       } catch (fcmError) {
         console.error('FCM push notification delivery failed:', fcmError.message);
       }
@@ -77,5 +109,5 @@ const sendNotification = async ({ recipient, sender, clientId, title, message, t
 };
 
 module.exports = {
-  sendNotification
+  sendNotification,
 };

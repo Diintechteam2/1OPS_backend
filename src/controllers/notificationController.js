@@ -1,6 +1,7 @@
 const Notification = require('../models/Notification');
 const User = require('../models/User');
 const sendResponse = require('../utils/sendResponse');
+const { sendNotification } = require('../utils/notificationHelper');
 
 // Fetch notifications for the logged-in user
 exports.getNotifications = async (req, res, next) => {
@@ -67,6 +68,27 @@ exports.saveFcmToken = async (req, res, next) => {
     await User.findByIdAndUpdate(userId, { fcmToken });
 
     return sendResponse(res, 200, true, 'FCM token saved successfully.');
+  } catch (error) {
+    next(error);
+  }
+};
+
+// Trigger a test notification (in-app + FCM push) for the logged-in user
+exports.sendTestNotification = async (req, res, next) => {
+  try {
+    const user = await User.findById(req.user._id).select('fcmToken');
+    await sendNotification({
+      recipient: req.user._id,
+      clientId: req.clientId,
+      title: 'Test Notification',
+      message: 'Your 1OPS notification channel is active and working.',
+      type: 'alert',
+      link: '/dashboard',
+    });
+
+    return sendResponse(res, 200, true, 'Test notification sent.', {
+      hasFcmToken: Boolean(user?.fcmToken),
+    });
   } catch (error) {
     next(error);
   }

@@ -9,9 +9,11 @@ try {
   const projectId = process.env.FIREBASE_PROJECT_ID;
 
   if (serviceAccountPath) {
-    // Resolve absolute path relative to project working directory
-    const absolutePath = path.resolve(process.cwd(), serviceAccountPath);
-    
+    // Resolve relative to working directory first, then fallback to backend root
+    const cwdPath = path.resolve(process.cwd(), serviceAccountPath);
+    const rootPath = path.resolve(__dirname, '../..', serviceAccountPath);
+    const absolutePath = fs.existsSync(cwdPath) ? cwdPath : rootPath;
+
     if (fs.existsSync(absolutePath)) {
       const serviceAccount = require(absolutePath);
       

@@ -36,6 +36,19 @@ const workReportSchema = new mongoose.Schema(
       type: [String],
       default: [],
     },
+    departmentType: {
+      type: String,
+      default: '',
+    },
+    metrics: {
+      callsCount: { type: Number, default: 0 },
+      leadsCount: { type: Number, default: 0 },
+      interestedCount: { type: Number, default: 0 },
+      videosCount: { type: Number, default: 0 },
+      clientName: { type: String, default: '' },
+      deliverableLink: { type: String, default: '' },
+      videoStatus: { type: String, default: '' },
+    },
   },
   {
     timestamps: true,

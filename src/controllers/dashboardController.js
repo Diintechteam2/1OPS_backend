@@ -4,6 +4,7 @@ const Leave = require('../models/Leave');
 const WFHRequest = require('../models/WFHRequest');
 const { getTodayString } = require('../utils/dateHelpers');
 const sendResponse = require('../utils/sendResponse');
+const { normalizeDepartment } = require('../utils/departmentConfig');
 
 exports.getSummary = async (req, res, next) => {
   try {
@@ -53,8 +54,17 @@ exports.getSummary = async (req, res, next) => {
       status: { $in: ['present', 'late'] }
     });
 
-    // 4. Recent active policies and announcements for this client
-    const recentAnnouncements = await Policy.find({ isActive: true, clientId })
+    // 4. Recent active policies and announcements for this client & department
+    const deptKey = normalizeDepartment(req.user?.department);
+    const recentAnnouncements = await Policy.find({
+      isActive: true,
+      clientId,
+      $or: [
+        { targetDepartments: { $exists: false } },
+        { targetDepartments: { $size: 0 } },
+        { targetDepartments: { $in: ['all', deptKey] } },
+      ],
+    })
       .sort({ createdAt: -1 })
       .limit(5);
 

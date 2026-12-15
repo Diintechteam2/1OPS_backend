@@ -1,11 +1,20 @@
 const WorkReport = require('../models/WorkReport');
 const { getTodayString } = require('../utils/dateHelpers');
 const sendResponse = require('../utils/sendResponse');
+const { normalizeDepartment } = require('../utils/departmentConfig');
 
 // Submit daily work report
 exports.submitReport = async (req, res, next) => {
   try {
-    const { title, details, tags = [], priority = 2, attachments = [] } = req.body;
+    const {
+      title,
+      details,
+      tags = [],
+      priority = 2,
+      attachments = [],
+      departmentType,
+      metrics = {},
+    } = req.body;
     const todayStr = getTodayString();
 
     if (!title || !details) {
@@ -30,7 +39,9 @@ exports.submitReport = async (req, res, next) => {
       details,
       tags,
       priority,
-      attachments
+      attachments,
+      departmentType: departmentType || normalizeDepartment(req.user?.department),
+      metrics,
     });
 
     return sendResponse(res, 201, true, 'Work report submitted successfully', report);
@@ -99,7 +110,15 @@ exports.getReportById = async (req, res, next) => {
 exports.updateReport = async (req, res, next) => {
   try {
     const { id } = req.params;
-    const { title, details, tags = [], priority = 2, attachments = [] } = req.body;
+    const {
+      title,
+      details,
+      tags = [],
+      priority = 2,
+      attachments = [],
+      departmentType,
+      metrics,
+    } = req.body;
 
     if (!title || !details) {
       return sendResponse(res, 400, false, 'Title and details are required.');
@@ -115,6 +134,8 @@ exports.updateReport = async (req, res, next) => {
     report.tags = tags;
     report.priority = priority;
     report.attachments = attachments;
+    if (departmentType !== undefined) report.departmentType = departmentType;
+    if (metrics !== undefined) report.metrics = metrics;
 
     await report.save();
 
