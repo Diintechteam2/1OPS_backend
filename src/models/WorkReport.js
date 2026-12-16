@@ -18,11 +18,11 @@ const workReportSchema = new mongoose.Schema(
     },
     title: {
       type: String,
-      required: true,
+      default: '',
     },
     details: {
       type: String,
-      required: true,
+      default: '',
     },
     tags: {
       type: [String],
@@ -42,6 +42,9 @@ const workReportSchema = new mongoose.Schema(
     },
     metrics: {
       callsCount: { type: Number, default: 0 },
+      answeredCount: { type: Number, default: 0 },
+      noResponseCount: { type: Number, default: 0 },
+      notConnectedCount: { type: Number, default: 0 },
       leadsCount: { type: Number, default: 0 },
       interestedCount: { type: Number, default: 0 },
       videosCount: { type: Number, default: 0 },

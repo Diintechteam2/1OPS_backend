@@ -3,22 +3,113 @@ const { getTodayString } = require('../utils/dateHelpers');
 const sendResponse = require('../utils/sendResponse');
 const { normalizeDepartment } = require('../utils/departmentConfig');
 
+// Shared helper to validate and normalize role/department-specific work report payloads
+const prepareReportPayload = (body, user, dateStr) => {
+  const {
+    title = '',
+    details = '',
+    tags = [],
+    priority = 2,
+    attachments = [],
+    departmentType,
+    metrics = {},
+  } = body;
+
+  const effectiveDept = departmentType || normalizeDepartment(user?.department);
+  const cleanTitle = String(title || '').trim();
+  const cleanDetails = String(details || '').trim();
+
+  if (effectiveDept === 'sales') {
+    const callsCount = Number(metrics.callsCount) || 0;
+    const answeredCount = Number(metrics.answeredCount) || 0;
+    const noResponseCount = Number(metrics.noResponseCount) || 0;
+    const notConnectedCount = Number(metrics.notConnectedCount) || 0;
+    const leadsCount = Number(metrics.leadsCount) || 0;
+    const interestedCount = Number(metrics.interestedCount) || 0;
+
+    if (callsCount < 0 || answeredCount < 0 || noResponseCount < 0 || notConnectedCount < 0) {
+      return { error: 'Call counts cannot be negative.' };
+    }
+
+    return {
+      data: {
+        title: cleanTitle || `Sales Call Report — ${dateStr}`,
+        details:
+          cleanDetails ||
+          `Total Calls: ${callsCount} | Answered: ${answeredCount} | No Response: ${noResponseCount} | Not Connected: ${notConnectedCount}`,
+        tags: Array.isArray(tags) ? tags : [],
+        priority: Number(priority) || 2,
+        attachments: Array.isArray(attachments) ? attachments : [],
+        departmentType: 'sales',
+        metrics: {
+          callsCount,
+          answeredCount,
+          noResponseCount,
+          notConnectedCount,
+          leadsCount,
+          interestedCount,
+        },
+      },
+    };
+  }
+
+  if (effectiveDept === 'video_editing') {
+    const videosCount = Number(metrics.videosCount) || 0;
+    const clientName = String(metrics.clientName || '').trim();
+    const deliverableLink = String(metrics.deliverableLink || '').trim();
+    const videoStatus = String(metrics.videoStatus || 'final').trim();
+
+    if (videosCount < 0) {
+      return { error: 'Videos count cannot be negative.' };
+    }
+
+    return {
+      data: {
+        title:
+          cleanTitle ||
+          `Video Editing Report${clientName ? ` — ${clientName}` : ''} (${videosCount} ${videosCount === 1 ? 'Video' : 'Videos'})`,
+        details:
+          cleanDetails ||
+          `Videos Edited: ${videosCount}${clientName ? ` | Client: ${clientName}` : ''} | Status: ${videoStatus}${deliverableLink ? ` | Link: ${deliverableLink}` : ''}`,
+        tags: Array.isArray(tags) ? tags : [],
+        priority: Number(priority) || 2,
+        attachments: Array.isArray(attachments) ? attachments : [],
+        departmentType: 'video_editing',
+        metrics: {
+          videosCount,
+          clientName,
+          deliverableLink,
+          videoStatus,
+        },
+      },
+    };
+  }
+
+  // Standard / Tech / Operations report requires title & details
+  if (!cleanTitle || !cleanDetails) {
+    return { error: 'Title and details are required.' };
+  }
+
+  return {
+    data: {
+      title: cleanTitle,
+      details: cleanDetails,
+      tags: Array.isArray(tags) ? tags : [],
+      priority: Number(priority) || 2,
+      attachments: Array.isArray(attachments) ? attachments : [],
+      departmentType: effectiveDept,
+      metrics,
+    },
+  };
+};
+
 // Submit daily work report
 exports.submitReport = async (req, res, next) => {
   try {
-    const {
-      title,
-      details,
-      tags = [],
-      priority = 2,
-      attachments = [],
-      departmentType,
-      metrics = {},
-    } = req.body;
     const todayStr = getTodayString();
-
-    if (!title || !details) {
-      return sendResponse(res, 400, false, 'Title and details are required.');
+    const { data, error } = prepareReportPayload(req.body, req.user, todayStr);
+    if (error) {
+      return sendResponse(res, 400, false, error);
     }
 
     // Check if report already exists for today
@@ -27,7 +118,7 @@ exports.submitReport = async (req, res, next) => {
       return res.status(409).json({
         success: false,
         message: 'Already submitted today. You can only submit one report per day.',
-        error: 'CONFLICT'
+        error: 'CONFLICT',
       });
     }
 
@@ -35,13 +126,7 @@ exports.submitReport = async (req, res, next) => {
       userId: req.user._id,
       clientId: req.clientId,
       date: todayStr,
-      title,
-      details,
-      tags,
-      priority,
-      attachments,
-      departmentType: departmentType || normalizeDepartment(req.user?.department),
-      metrics,
+      ...data,
     });
 
     return sendResponse(res, 201, true, 'Work report submitted successfully', report);
@@ -69,8 +154,8 @@ exports.getMyReports = async (req, res, next) => {
         total,
         page,
         limit,
-        pages: Math.ceil(total / limit)
-      }
+        pages: Math.ceil(total / limit),
+      },
     });
   } catch (error) {
     next(error);
@@ -82,10 +167,10 @@ exports.checkTodayReportStatus = async (req, res, next) => {
   try {
     const todayStr = getTodayString();
     const report = await WorkReport.findOne({ userId: req.user._id, clientId: req.clientId, date: todayStr });
-    
+
     return sendResponse(res, 200, true, 'Today report status checked', {
       submitted: !!report,
-      report: report || null
+      report: report || null,
     });
   } catch (error) {
     next(error);
@@ -110,32 +195,23 @@ exports.getReportById = async (req, res, next) => {
 exports.updateReport = async (req, res, next) => {
   try {
     const { id } = req.params;
-    const {
-      title,
-      details,
-      tags = [],
-      priority = 2,
-      attachments = [],
-      departmentType,
-      metrics,
-    } = req.body;
-
-    if (!title || !details) {
-      return sendResponse(res, 400, false, 'Title and details are required.');
-    }
-
     const report = await WorkReport.findOne({ _id: id, userId: req.user._id, clientId: req.clientId });
     if (!report) {
       return sendResponse(res, 404, false, 'Work report not found or unauthorized.');
     }
 
-    report.title = title;
-    report.details = details;
-    report.tags = tags;
-    report.priority = priority;
-    report.attachments = attachments;
-    if (departmentType !== undefined) report.departmentType = departmentType;
-    if (metrics !== undefined) report.metrics = metrics;
+    const { data, error } = prepareReportPayload(req.body, req.user, report.date);
+    if (error) {
+      return sendResponse(res, 400, false, error);
+    }
+
+    report.title = data.title;
+    report.details = data.details;
+    report.tags = data.tags;
+    report.priority = data.priority;
+    report.attachments = data.attachments;
+    report.departmentType = data.departmentType;
+    report.metrics = data.metrics;
 
     await report.save();
 
