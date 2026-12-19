@@ -59,13 +59,13 @@ exports.markAllAsRead = async (req, res, next) => {
 // Save mobile device FCM Token
 exports.saveFcmToken = async (req, res, next) => {
   try {
-    const { fcmToken } = req.body;
-    if (!fcmToken) {
+    const cleanToken = typeof req.body.fcmToken === 'string' ? req.body.fcmToken.trim() : '';
+    if (!cleanToken) {
       return sendResponse(res, 400, false, 'FCM token is required.');
     }
 
     const userId = req.user._id;
-    await User.findByIdAndUpdate(userId, { fcmToken });
+    await User.findByIdAndUpdate(userId, { fcmToken: cleanToken });
 
     return sendResponse(res, 200, true, 'FCM token saved successfully.');
   } catch (error) {
@@ -77,7 +77,9 @@ exports.saveFcmToken = async (req, res, next) => {
 exports.sendTestNotification = async (req, res, next) => {
   try {
     const user = await User.findById(req.user._id).select('fcmToken');
-    await sendNotification({
+    const hasFcmToken = Boolean(user?.fcmToken && user.fcmToken.trim() !== '');
+
+    const delivery = await sendNotification({
       recipient: req.user._id,
       clientId: req.clientId,
       title: 'Test Notification',
@@ -86,8 +88,15 @@ exports.sendTestNotification = async (req, res, next) => {
       link: '/dashboard',
     });
 
-    return sendResponse(res, 200, true, 'Test notification sent.', {
-      hasFcmToken: Boolean(user?.fcmToken),
+    const responseMessage = delivery.fcmSent
+      ? 'Test notification sent via FCM.'
+      : 'Notification saved in DB, but FCM push delivery failed.';
+
+    return sendResponse(res, 200, true, responseMessage, {
+      hasFcmToken,
+      fcmSent: delivery.fcmSent,
+      messageId: delivery.messageId,
+      fcmError: delivery.fcmError,
     });
   } catch (error) {
     next(error);

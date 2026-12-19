@@ -24,11 +24,11 @@ const prepareReportPayload = (body, user, dateStr) => {
     const answeredCount = Number(metrics.answeredCount) || 0;
     const noResponseCount = Number(metrics.noResponseCount) || 0;
     const notConnectedCount = Number(metrics.notConnectedCount) || 0;
-    const leadsCount = Number(metrics.leadsCount) || 0;
     const interestedCount = Number(metrics.interestedCount) || 0;
+    const leadsCount = metrics.leadsCount !== undefined ? Number(metrics.leadsCount) || 0 : interestedCount;
 
-    if (callsCount < 0 || answeredCount < 0 || noResponseCount < 0 || notConnectedCount < 0) {
-      return { error: 'Call counts cannot be negative.' };
+    if (callsCount < 0 || answeredCount < 0 || noResponseCount < 0 || notConnectedCount < 0 || interestedCount < 0) {
+      return { error: 'Call and interested counts cannot be negative.' };
     }
 
     return {
@@ -36,7 +36,7 @@ const prepareReportPayload = (body, user, dateStr) => {
         title: cleanTitle || `Sales Call Report — ${dateStr}`,
         details:
           cleanDetails ||
-          `Total Calls: ${callsCount} | Answered: ${answeredCount} | No Response: ${noResponseCount} | Not Connected: ${notConnectedCount}`,
+          `Total Calls: ${callsCount} | Answered: ${answeredCount} | No Response: ${noResponseCount} | Not Connected: ${notConnectedCount} | Interested: ${interestedCount}`,
         tags: Array.isArray(tags) ? tags : [],
         priority: Number(priority) || 2,
         attachments: Array.isArray(attachments) ? attachments : [],
