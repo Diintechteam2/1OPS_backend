@@ -11,6 +11,7 @@ router.get('/', notificationController.getNotifications);
 router.patch('/read-all', notificationController.markAllAsRead);
 router.patch('/:id/read', notificationController.markAsRead);
 router.post('/fcm-token', notificationController.saveFcmToken);
+router.delete('/fcm-token', notificationController.deleteFcmToken);
 router.post('/test', notificationController.sendTestNotification);
 
 module.exports = router;

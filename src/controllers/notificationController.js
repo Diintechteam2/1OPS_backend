@@ -56,18 +56,47 @@ exports.markAllAsRead = async (req, res, next) => {
   }
 };
 
-// Save mobile device FCM Token
+// Save mobile device FCM Token (enforces atomic 1-token-to-1-user ownership across all tenants)
 exports.saveFcmToken = async (req, res, next) => {
   try {
-    const cleanToken = typeof req.body.fcmToken === 'string' ? req.body.fcmToken.trim() : '';
+    const cleanToken = typeof req.body?.fcmToken === 'string' ? req.body.fcmToken.trim() : '';
     if (!cleanToken) {
       return sendResponse(res, 400, false, 'FCM token is required.');
     }
 
     const userId = req.user._id;
-    await User.findByIdAndUpdate(userId, { fcmToken: cleanToken });
+
+    // 1. Remove this token from ALL other users across ALL clients to prevent cross-user leaks
+    await User.updateMany(
+      { _id: { $ne: userId }, fcmToken: cleanToken },
+      { $set: { fcmToken: '' } }
+    );
+
+    // 2. Assign token to the current authenticated user
+    await User.findByIdAndUpdate(userId, { $set: { fcmToken: cleanToken } });
 
     return sendResponse(res, 200, true, 'FCM token saved successfully.');
+  } catch (error) {
+    next(error);
+  }
+};
+
+// Remove mobile device FCM Token on logout
+exports.deleteFcmToken = async (req, res, next) => {
+  try {
+    const cleanToken = typeof req.body?.fcmToken === 'string' ? req.body.fcmToken.trim() : '';
+    const userId = req.user._id;
+
+    if (cleanToken) {
+      await User.updateMany(
+        { $or: [{ _id: userId, fcmToken: cleanToken }, { fcmToken: cleanToken }] },
+        { $set: { fcmToken: '' } }
+      );
+    } else {
+      await User.findByIdAndUpdate(userId, { $set: { fcmToken: '' } });
+    }
+
+    return sendResponse(res, 200, true, 'FCM token removed.');
   } catch (error) {
     next(error);
   }

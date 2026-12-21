@@ -1,13 +1,16 @@
 const Notification = require('../models/Notification');
 const User = require('../models/User');
+const Client = require('../models/Client');
 const { messaging, getFirebaseInitError } = require('../config/firebase');
 
 const INVALID_FCM_ERROR_CODES = new Set([
   'messaging/registration-token-not-registered',
   'messaging/invalid-registration-token',
+  'messaging/mismatched-credential',
 ]);
 
-const buildFcmBasePayload = ({ title, message, type, link }) => ({
+const buildFcmPayload = ({ token, title, message, type, link, notificationId, recipientId, clientSlug }) => ({
+  token,
   notification: {
     title: String(title),
     body: String(message),
@@ -17,6 +20,9 @@ const buildFcmBasePayload = ({ title, message, type, link }) => ({
     message: String(message),
     type: String(type || 'alert'),
     link: String(link || '/dashboard'),
+    notificationId: String(notificationId || ''),
+    recipientId: String(recipientId || ''),
+    clientSlug: String(clientSlug || ''),
   },
   android: {
     priority: 'high',
@@ -44,13 +50,14 @@ const clearStaleFcmTokens = async (userIds) => {
 /**
  * Utility to send notifications (in-app DB + FCM push).
  * Supports single `recipient`, an array of `recipients`, or `recipientRoles` scoped by `clientId`.
- * Returns delivery summary: { fcmSent, successCount, failureCount, messageId, fcmError }.
+ * Sends per-user FCM payloads with explicit `recipientId` & `notificationId` to prevent cross-user leakage.
  */
 const sendNotification = async ({
   recipient,
   recipients: explicitRecipients,
   sender,
   clientId,
+  clientSlug: explicitClientSlug,
   title,
   message,
   type,
@@ -87,6 +94,13 @@ const sendNotification = async ({
       return result;
     }
 
+    // Resolve clientSlug once for FCM data payload
+    let resolvedSlug = explicitClientSlug || '';
+    if (!resolvedSlug && clientId) {
+      const clientDoc = await Client.findById(clientId).select('slug').lean();
+      resolvedSlug = clientDoc?.slug || '';
+    }
+
     const notificationDocs = uniqueRecipients.map((rec) => ({
       recipient: rec,
       sender: sender || null,
@@ -98,7 +112,10 @@ const sendNotification = async ({
       isRead: false,
     }));
 
-    await Notification.insertMany(notificationDocs);
+    const insertedDocs = await Notification.insertMany(notificationDocs);
+    const notifIdByRecipient = new Map(
+      insertedDocs.map((doc) => [String(doc.recipient), String(doc._id)])
+    );
 
     const usersWithTokens = await User.find({
       _id: { $in: uniqueRecipients },
@@ -117,70 +134,66 @@ const sendNotification = async ({
       return result;
     }
 
-    const basePayload = buildFcmBasePayload({ title, message, type, link });
+    // Send individually so each push carries its own recipientId & notificationId
+    const staleUserIds = [];
+    const errors = [];
 
-    if (validUsers.length === 1) {
-      const targetUser = validUsers[0];
-      try {
-        const messageId = await messaging.send({
+    const sendResults = await Promise.allSettled(
+      validUsers.map(async (targetUser) => {
+        const uid = String(targetUser._id);
+        const payload = buildFcmPayload({
           token: targetUser.fcmToken.trim(),
-          ...basePayload,
+          title,
+          message,
+          type,
+          link,
+          notificationId: notifIdByRecipient.get(uid) || '',
+          recipientId: uid,
+          clientSlug: resolvedSlug,
         });
-        result.fcmSent = true;
-        result.successCount = 1;
-        result.messageId = messageId;
-        console.log(`FCM single send succeeded: ${messageId}`);
-      } catch (fcmError) {
-        const code = fcmError.code || 'messaging/unknown-error';
-        result.failureCount = 1;
-        result.fcmError = `${code}: ${fcmError.message}`;
-        console.error('FCM single send failed:', result.fcmError);
-        if (INVALID_FCM_ERROR_CODES.has(fcmError.code)) {
-          await clearStaleFcmTokens([targetUser._id]);
+
+        try {
+          const messageId = await messaging.send(payload);
+          return { ok: true, messageId };
+        } catch (fcmError) {
+          const code = fcmError.code || 'messaging/unknown-error';
+          const errText = `${code}: ${fcmError.message}`;
+          if (INVALID_FCM_ERROR_CODES.has(fcmError.code)) {
+            staleUserIds.push(targetUser._id);
+          }
+          return { ok: false, error: errText };
         }
+      })
+    );
+
+    for (const item of sendResults) {
+      if (item.status === 'fulfilled' && item.value.ok) {
+        result.successCount += 1;
+        if (!result.messageId) result.messageId = item.value.messageId;
+      } else {
+        result.failureCount += 1;
+        const errMsg = item.status === 'fulfilled' ? item.value.error : item.reason?.message;
+        if (errMsg) errors.push(errMsg);
       }
-      return result;
     }
 
-    // Multiple recipients: multicast
-    try {
-      const response = await messaging.sendEachForMulticast({
-        tokens: validUsers.map((u) => u.fcmToken.trim()),
-        ...basePayload,
-      });
+    result.fcmSent = result.successCount > 0;
+    if (!result.fcmSent && errors.length > 0) {
+      result.fcmError = errors[0];
+    }
 
-      result.successCount = response.successCount;
-      result.failureCount = response.failureCount;
-      result.fcmSent = response.successCount > 0;
+    if (staleUserIds.length > 0) {
+      await clearStaleFcmTokens(staleUserIds);
+    }
 
-      console.log(`FCM Multicast sent: ${response.successCount} sent. ${response.failureCount} failed.`);
-
-      if (Array.isArray(response.responses)) {
-        const firstSuccess = response.responses.find((r) => r.success && r.messageId);
-        if (firstSuccess) result.messageId = firstSuccess.messageId;
-
-        const staleUserIds = [];
-        const errors = [];
-        response.responses.forEach((resp, idx) => {
-          if (!resp.success && resp.error) {
-            errors.push(`${resp.error.code || 'unknown'}: ${resp.error.message}`);
-            if (INVALID_FCM_ERROR_CODES.has(resp.error.code)) {
-              staleUserIds.push(validUsers[idx]._id);
-            }
-          }
-        });
-
-        if (errors.length > 0 && !result.fcmSent) {
-          result.fcmError = errors[0];
-        }
-        if (staleUserIds.length > 0) {
-          await clearStaleFcmTokens(staleUserIds);
-        }
+    if (validUsers.length === 1) {
+      if (result.fcmSent) {
+        console.log(`FCM single send succeeded: ${result.messageId}`);
+      } else {
+        console.error('FCM single send failed:', result.fcmError);
       }
-    } catch (fcmError) {
-      result.failureCount = validUsers.length;
-      result.fcmError = `${fcmError.code || 'messaging/multicast-error'}: ${fcmError.message}`;
-      console.error('FCM push notification delivery failed:', result.fcmError);
+    } else {
+      console.log(`FCM batch sent: ${result.successCount} sent. ${result.failureCount} failed.`);
     }
 
     return result;

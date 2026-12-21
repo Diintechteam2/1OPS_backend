@@ -136,9 +136,20 @@ exports.deleteProfilePhoto = async (req, res, next) => {
   }
 };
 
-// Logout (handled client-side, but API confirms invalidation)
-exports.logout = (req, res) => {
-  return sendResponse(res, 200, true, 'Logged out successfully. Please clear token from storage.');
+// Logout — clear user's FCM token so logged-out devices never receive pushes for this account
+exports.logout = async (req, res, next) => {
+  try {
+    const cleanToken = typeof req.body?.fcmToken === 'string' ? req.body.fcmToken.trim() : '';
+    if (req.user?._id) {
+      await User.findByIdAndUpdate(req.user._id, { $set: { fcmToken: '' } });
+    }
+    if (cleanToken) {
+      await User.updateMany({ fcmToken: cleanToken }, { $set: { fcmToken: '' } });
+    }
+    return sendResponse(res, 200, true, 'Logged out successfully. Please clear token from storage.');
+  } catch (error) {
+    next(error);
+  }
 };
 
 // Developer Mock Login for instant local testing without Google Credentials

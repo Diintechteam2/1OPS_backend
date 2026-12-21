@@ -8,10 +8,32 @@ const { sendNotification } = require('./notificationHelper');
 
 let lastRunSlot = '';
 
+const MARKED_ATTENDANCE_FILTER = (todayStr) => ({
+  date: todayStr,
+  $or: [
+    { checkInTime: { $exists: true, $ne: null } },
+    { isMarked: true },
+    { status: { $in: ['present', 'late', 'half-day', 'wfh', 'leave'] } },
+  ],
+});
+
 // Scan and trigger notifications for missing attendance / absent employees
 const runAttendanceAlerts = async (mode = 'morning') => {
+  const summary = {
+    job: mode === 'evening' ? 'absent_alert' : 'checkin_reminder',
+    date: getTodayString(),
+    totalActive: 0,
+    skippedNotJoined: 0,
+    skippedWeekend: 0,
+    skippedAlreadyMarked: 0,
+    skippedOnLeave: 0,
+    skippedWfh: 0,
+    skippedAlreadyNotified: 0,
+    sentCount: 0,
+  };
+
   try {
-    const todayStr = getTodayString(); // 'YYYY-MM-DD' in Asia/Kolkata
+    const todayStr = summary.date; // 'YYYY-MM-DD' in Asia/Kolkata
     const now = new Date();
     const istTime = new Date(now.getTime() + 5.5 * 60 * 60 * 1000);
     const istDayOfWeek = istTime.getUTCDay(); // 0 (Sun) .. 6 (Sat)
@@ -20,28 +42,60 @@ const runAttendanceAlerts = async (mode = 'morning') => {
     const startOfIstDay = new Date(`${todayStr}T00:00:00+05:30`);
     const endOfIstDay = new Date(`${todayStr}T23:59:59.999+05:30`);
 
-    const employees = await User.find({ role: 'employee', isActive: true });
+    // 1. Fetch active, approved employees only
+    const employees = await User.find({
+      role: 'employee',
+      isActive: true,
+      $or: [{ approvalStatus: 'approved' }, { approvalStatus: { $exists: false } }],
+    }).select('_id clientId name employeeId weekends joiningDate');
+
+    summary.totalActive = employees.length;
+
+    // 2. Batch-fetch all user IDs who already marked attendance today (normalize to string Set)
+    const markedUserIds = await Attendance.distinct('userId', MARKED_ATTENDANCE_FILTER(todayStr));
+    const markedUserSet = new Set(markedUserIds.map((id) => String(id)));
+
+    const empNotifTitle = mode === 'evening' ? 'Marked Absent Today' : 'Attendance Reminder';
 
     for (const emp of employees) {
-      // 1. Skip employee's configured weekend days (defaults to Sunday [0])
+      const empIdStr = String(emp._id);
+
+      // Skip if joiningDate is after today in IST
+      if (emp.joiningDate) {
+        const joinDateStr = getTodayString(new Date(emp.joiningDate));
+        if (joinDateStr > todayStr) {
+          summary.skippedNotJoined += 1;
+          continue;
+        }
+      }
+
+      // Skip employee's configured weekend days (defaults to Sunday [0])
       const empWeekends = Array.isArray(emp.weekends) && emp.weekends.length > 0 ? emp.weekends : [0];
-      if (empWeekends.includes(istDayOfWeek)) continue;
+      if (empWeekends.includes(istDayOfWeek)) {
+        summary.skippedWeekend += 1;
+        continue;
+      }
 
-      // 2. Check if employee already marked attendance today (skip unless explicitly marked absent)
-      const attendance = await Attendance.findOne({ userId: emp._id, date: todayStr });
-      if (attendance && attendance.status !== 'absent') continue;
+      // Skip if already marked today (present, late, half-day, wfh, leave, or has checkInTime/isMarked)
+      if (markedUserSet.has(empIdStr)) {
+        summary.skippedAlreadyMarked += 1;
+        continue;
+      }
 
-      // 3. Check if employee has an approved leave today
-      const approvedLeave = await Leave.findOne({
+      // Skip if employee has an approved leave today
+      const approvedLeave = await Leave.exists({
         userId: emp._id,
         status: 'approved',
         fromDate: { $lte: endOfIstDay },
         toDate: { $gte: startOfIstDay },
       });
-      if (approvedLeave) continue;
+      if (approvedLeave) {
+        summary.skippedOnLeave += 1;
+        continue;
+      }
 
-      // 4. Check if employee has an approved WFH today
-      const approvedWfh = await WFHRequest.findOne({
+      // Skip if employee has an approved WFH today
+      const approvedWfh = await WFHRequest.exists({
         userId: emp._id,
         status: 'approved',
         $or: [
@@ -49,26 +103,41 @@ const runAttendanceAlerts = async (mode = 'morning') => {
           { fromDate: { $lte: endOfIstDay }, toDate: { $gte: startOfIstDay } },
         ],
       });
-      if (approvedWfh) continue;
+      if (approvedWfh) {
+        summary.skippedWfh += 1;
+        continue;
+      }
+
+      // DB-level idempotency check (prevents duplicate sends on Render restarts/redeploys)
+      const alreadyNotified = await Notification.exists({
+        recipient: emp._id,
+        title: empNotifTitle,
+        createdAt: { $gte: startOfIstDay },
+      });
+      if (alreadyNotified) {
+        summary.skippedAlreadyNotified += 1;
+        continue;
+      }
+
+      // Fresh re-check right before sending in case employee punched in while loop was running
+      const markedNow = await Attendance.exists({
+        userId: emp._id,
+        ...MARKED_ATTENDANCE_FILTER(todayStr),
+      });
+      if (markedNow) {
+        summary.skippedAlreadyMarked += 1;
+        continue;
+      }
 
       if (mode === 'evening') {
-        // Avoid duplicate absent alert if already notified today (e.g. manually marked absent)
-        const alreadyNotifiedAbsent = await Notification.exists({
+        await sendNotification({
+          clientId: emp.clientId,
           recipient: emp._id,
           title: 'Marked Absent Today',
-          createdAt: { $gte: startOfIstDay },
+          message: `You haven't marked attendance for ${todayStr} and are marked Absent. Submit a correction request if this was a mistake.`,
+          type: 'alert',
+          link: '/correction/request',
         });
-
-        if (!alreadyNotifiedAbsent) {
-          await sendNotification({
-            clientId: emp.clientId,
-            recipient: emp._id,
-            title: 'Marked Absent Today',
-            message: `You haven't marked attendance for ${todayStr} and are marked Absent. Submit a correction request if this was a mistake.`,
-            type: 'alert',
-            link: '/correction/request',
-          });
-        }
 
         await sendNotification({
           clientId: emp.clientId,
@@ -97,7 +166,11 @@ const runAttendanceAlerts = async (mode = 'morning') => {
           link: `/client/attendance?date=${todayStr}`,
         });
       }
+
+      summary.sentCount += 1;
     }
+
+    console.log('Attendance scheduler summary:', JSON.stringify(summary));
   } catch (error) {
     console.error('runAttendanceAlerts error:', error.message);
   }
