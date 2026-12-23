@@ -42,10 +42,17 @@ const errorHandler = (err, req, res, next) => {
 
   // Handle Multer File Upload Errors
   if (err.name === 'MulterError') {
-    statusCode = 400;
-    errorCode = 'BAD_REQUEST';
     if (err.code === 'LIMIT_FILE_SIZE') {
-      message = 'Uploaded image exceeds the maximum allowed size limit.';
+      statusCode = 413;
+      errorCode = 'PAYLOAD_TOO_LARGE';
+      message = 'Uploaded image exceeds the maximum allowed size limit (2 MB per image).';
+    } else if (err.code === 'LIMIT_FILE_COUNT' || err.code === 'LIMIT_UNEXPECTED_FILE') {
+      statusCode = 400;
+      errorCode = 'BAD_REQUEST';
+      message = 'Too many files uploaded. Maximum 5 images are allowed.';
+    } else {
+      statusCode = 400;
+      errorCode = 'BAD_REQUEST';
     }
   }
 

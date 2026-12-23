@@ -9,37 +9,59 @@ const INVALID_FCM_ERROR_CODES = new Set([
   'messaging/mismatched-credential',
 ]);
 
-const buildFcmPayload = ({ token, title, message, type, link, notificationId, recipientId, clientSlug }) => ({
+const buildFcmPayload = ({
   token,
-  notification: {
-    title: String(title),
-    body: String(message),
-  },
-  data: {
-    title: String(title),
-    message: String(message),
-    type: String(type || 'alert'),
-    link: String(link || '/dashboard'),
-    notificationId: String(notificationId || ''),
-    recipientId: String(recipientId || ''),
-    clientSlug: String(clientSlug || ''),
-  },
-  android: {
-    priority: 'high',
+  title,
+  message,
+  type,
+  link,
+  notificationId,
+  recipientId,
+  clientSlug,
+  extraData = {},
+}) => {
+  const stringifiedExtra = {};
+  if (extraData && typeof extraData === 'object') {
+    Object.entries(extraData).forEach(([k, v]) => {
+      if (v !== undefined && v !== null) {
+        stringifiedExtra[k] = String(v);
+      }
+    });
+  }
+
+  return {
+    token,
     notification: {
-      channelId: 'high_importance_channel',
-      priority: 'max',
-      defaultSound: true,
+      title: String(title),
+      body: String(message),
     },
-  },
-  apns: {
-    payload: {
-      aps: {
-        sound: 'default',
+    data: {
+      title: String(title),
+      message: String(message),
+      type: String(type || 'alert'),
+      link: String(link || '/dashboard'),
+      notificationId: String(notificationId || ''),
+      recipientId: String(recipientId || ''),
+      clientSlug: String(clientSlug || ''),
+      ...stringifiedExtra,
+    },
+    android: {
+      priority: 'high',
+      notification: {
+        channelId: 'high_importance_channel',
+        priority: 'max',
+        defaultSound: true,
       },
     },
-  },
-});
+    apns: {
+      payload: {
+        aps: {
+          sound: 'default',
+        },
+      },
+    },
+  };
+};
 
 const clearStaleFcmTokens = async (userIds) => {
   if (!userIds || userIds.length === 0) return;
@@ -63,6 +85,7 @@ const sendNotification = async ({
   type,
   link,
   recipientRoles,
+  extraData,
 }) => {
   const result = {
     fcmSent: false,
@@ -150,6 +173,7 @@ const sendNotification = async ({
           notificationId: notifIdByRecipient.get(uid) || '',
           recipientId: uid,
           clientSlug: resolvedSlug,
+          extraData,
         });
 
         try {

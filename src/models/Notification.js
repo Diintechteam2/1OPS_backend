@@ -27,7 +27,7 @@ const notificationSchema = new mongoose.Schema(
     },
     type: {
       type: String,
-      enum: ['request', 'approval', 'task', 'reminder', 'alert', 'feedback'],
+      enum: ['request', 'approval', 'task', 'reminder', 'alert', 'feedback', 'work_report_review'],
       default: 'alert',
     },
     isRead: {

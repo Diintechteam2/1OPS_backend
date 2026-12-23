@@ -1,5 +1,35 @@
 const mongoose = require('mongoose');
 
+const AttachmentSubSchema = new mongoose.Schema(
+  {
+    key: { type: String, required: true },
+    fileName: { type: String, default: '' },
+    mimeType: { type: String, default: 'image/jpeg' },
+    size: { type: Number, default: 0 },
+    uploadedAt: { type: Date, default: Date.now },
+  },
+  { _id: false }
+);
+
+const HrReviewSubSchema = new mongoose.Schema(
+  {
+    status: {
+      type: String,
+      enum: ['reviewed', 'changes_requested'],
+      default: 'reviewed',
+    },
+    message: { type: String, default: '' },
+    reviewedBy: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'User',
+      required: true,
+    },
+    reviewedAt: { type: Date, default: Date.now },
+    attachments: { type: [AttachmentSubSchema], default: [] },
+  },
+  { _id: false }
+);
+
 const workReportSchema = new mongoose.Schema(
   {
     userId: {
@@ -33,8 +63,12 @@ const workReportSchema = new mongoose.Schema(
       default: 2,
     },
     attachments: {
-      type: [String],
+      type: [mongoose.Schema.Types.Mixed],
       default: [],
+    },
+    hrReview: {
+      type: HrReviewSubSchema,
+      default: null,
     },
     departmentType: {
       type: String,

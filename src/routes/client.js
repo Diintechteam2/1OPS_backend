@@ -5,7 +5,7 @@ const adminOnlyMiddleware = require('../middleware/adminOnly');
 const clientSlugVerification = require('../middleware/clientSlugVerification');
 const leavePolicyController = require('../controllers/leavePolicyController');
 const leadController = require('../controllers/leadController');
-const { profilePhotoUpload } = require('../middleware/imageUpload');
+const { profilePhotoUpload, workReportImageUpload } = require('../middleware/imageUpload');
 const router = express.Router({ mergeParams: true });
 
 router.use(authMiddleware, clientSlugVerification, adminOnlyMiddleware);
@@ -57,6 +57,16 @@ router.put('/feedbacks/:id/resolve', clientController.resolveFeedback);
 
 // Work Reports
 router.get('/work-reports', clientController.getAllWorkReports);
+router.put(
+  '/work-reports/:id/review',
+  (req, res, next) => {
+    if (req.is('multipart/form-data')) {
+      return workReportImageUpload.array('attachments', 5)(req, res, next);
+    }
+    return next();
+  },
+  clientController.reviewWorkReport
+);
 
 // Calling Leads (Admin/HR View)
 router.get('/leads', leadController.getAllLeads);

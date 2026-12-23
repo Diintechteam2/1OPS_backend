@@ -12,11 +12,14 @@ const sendResponse = require('../utils/sendResponse');
 const bcrypt = require('bcryptjs');
 const { sendNotification } = require('../utils/notificationHelper');
 const { normalizeDepartment } = require('../utils/departmentConfig');
+const { detectImageMimeType } = require('../middleware/imageUpload');
 const {
   uploadToR2,
   deleteFromR2,
   resolveUserProfilePhoto,
   resolveAttendanceSelfies,
+  resolveWorkReportAttachments,
+  extractWorkReportR2Keys,
 } = require('../utils/r2Helper');
 
 // === EMPLOYEE MANAGEMENT ===
@@ -195,16 +198,25 @@ exports.deleteEmployeePermanently = async (req, res, next) => {
     }
 
     // Collect all R2 keys (profile photo + all attendance check-in/out selfies)
-    const attendanceRecords = await Attendance.find(
-      { userId: employee._id, clientId: req.clientId },
-      'checkInSelfie checkOutSelfie'
-    ).lean();
+    const [attendanceRecords, workReportRecords] = await Promise.all([
+      Attendance.find(
+        { userId: employee._id, clientId: req.clientId },
+        'checkInSelfie checkOutSelfie'
+      ).lean(),
+      WorkReport.find(
+        { userId: employee._id, clientId: req.clientId },
+        'attachments hrReview'
+      ).lean(),
+    ]);
 
     const r2Keys = [];
     if (employee.profileImageKey) r2Keys.push(employee.profileImageKey);
     attendanceRecords.forEach((rec) => {
       if (rec.checkInSelfie) r2Keys.push(rec.checkInSelfie);
       if (rec.checkOutSelfie) r2Keys.push(rec.checkOutSelfie);
+    });
+    workReportRecords.forEach((rep) => {
+      r2Keys.push(...extractWorkReportR2Keys(rep));
     });
 
     if (r2Keys.length > 0) {
@@ -1180,17 +1192,158 @@ exports.resolveFeedback = async (req, res, next) => {
 
 exports.getAllWorkReports = async (req, res, next) => {
   try {
-    const { date, userId } = req.query;
+    const { date, userId, reviewStatus } = req.query;
     const filter = { clientId: req.clientId };
 
     if (date) filter.date = date;
     if (userId) filter.userId = userId;
+    if (reviewStatus === 'pending') {
+      filter.hrReview = null;
+    } else if (reviewStatus === 'reviewed' || reviewStatus === 'changes_requested') {
+      filter['hrReview.status'] = reviewStatus;
+    }
 
     const reports = await WorkReport.find(filter)
       .populate('userId', 'name email employeeId department designation')
+      .populate('hrReview.reviewedBy', 'name role designation')
       .sort({ date: -1 });
 
-    return sendResponse(res, 200, true, 'Work reports fetched', reports);
+    const resolvedReports = await Promise.all(reports.map(resolveWorkReportAttachments));
+    return sendResponse(res, 200, true, 'Work reports fetched', resolvedReports);
+  } catch (error) {
+    next(error);
+  }
+};
+
+exports.reviewWorkReport = async (req, res, next) => {
+  try {
+    const { id } = req.params;
+    const report = await WorkReport.findOne({ _id: id, clientId: req.clientId });
+    if (!report) {
+      return sendResponse(res, 404, false, 'Work report not found.');
+    }
+
+    const rawStatus = req.body.status ? String(req.body.status).trim() : 'reviewed';
+    if (!['reviewed', 'changes_requested'].includes(rawStatus)) {
+      return sendResponse(res, 400, false, "Status must be 'reviewed' or 'changes_requested'.");
+    }
+
+    const message = typeof req.body.message === 'string' ? req.body.message.trim() : '';
+    if (message.length > 2000) {
+      return sendResponse(res, 400, false, 'Feedback message cannot exceed 2000 characters.');
+    }
+
+    const previousAttachments = Array.isArray(report.hrReview?.attachments) ? report.hrReview.attachments : [];
+    let keptAttachments = previousAttachments;
+    let droppedKeys = [];
+
+    if (req.body.retainedAttachments !== undefined) {
+      let retainedList = req.body.retainedAttachments;
+      if (typeof retainedList === 'string') {
+        try {
+          retainedList = retainedList.trim() ? JSON.parse(retainedList) : [];
+        } catch (_) {
+          return sendResponse(res, 400, false, "Invalid JSON format for 'retainedAttachments'.");
+        }
+      }
+      if (!Array.isArray(retainedList)) {
+        return sendResponse(res, 400, false, "'retainedAttachments' must be an array of keys.");
+      }
+
+      const retainedSet = new Set(retainedList.map(String));
+      keptAttachments = [];
+      previousAttachments.forEach((att) => {
+        if (att?.key && retainedSet.has(att.key)) {
+          keptAttachments.push(att);
+        } else if (att?.key) {
+          droppedKeys.push(att.key);
+        }
+      });
+    }
+
+    const files = Array.isArray(req.files) ? req.files : [];
+    if (keptAttachments.length + files.length > 5) {
+      return sendResponse(res, 400, false, 'Maximum 5 images are allowed per HR review.');
+    }
+
+    if (!message && keptAttachments.length === 0 && files.length === 0) {
+      return sendResponse(res, 400, false, 'Please provide a feedback message or attach at least one image.');
+    }
+
+    const validatedFiles = [];
+    for (const file of files) {
+      const detectedMime = detectImageMimeType(file.buffer);
+      if (!detectedMime) {
+        return sendResponse(res, 400, false, `Invalid image file '${file.originalname || 'attachment'}'. Only genuine JPEG, PNG, and WebP images are allowed.`);
+      }
+      const ext = detectedMime === 'image/png' ? 'png' : detectedMime === 'image/webp' ? 'webp' : 'jpg';
+      const rand = Math.random().toString(36).slice(2, 8);
+      const key = `work-reports/${req.clientId}/reviews/${report._id}/${Date.now()}-${rand}.${ext}`;
+      validatedFiles.push({ file, detectedMime, key });
+    }
+
+    const newlyUploaded = [];
+    for (const item of validatedFiles) {
+      await uploadToR2(item.file.buffer, item.key, item.detectedMime);
+      newlyUploaded.push({
+        key: item.key,
+        fileName: item.file.originalname || item.key.split('/').pop(),
+        mimeType: item.detectedMime,
+        size: item.file.size || item.file.buffer.length,
+        uploadedAt: new Date(),
+      });
+    }
+
+    if (droppedKeys.length > 0) {
+      await Promise.allSettled(droppedKeys.map((key) => deleteFromR2(key)));
+    }
+
+    const isUpdate = Boolean(report.hrReview);
+    const finalAttachments = [...keptAttachments, ...newlyUploaded];
+
+    report.hrReview = {
+      status: rawStatus,
+      message,
+      reviewedBy: req.user._id,
+      reviewedAt: new Date(),
+      attachments: finalAttachments,
+    };
+
+    await report.save();
+    await report.populate([
+      { path: 'userId', select: 'name email employeeId department designation' },
+      { path: 'hrReview.reviewedBy', select: 'name role designation' },
+    ]);
+
+    const targetEmployeeId = report.userId?._id ? String(report.userId._id) : String(report.userId);
+    if (targetEmployeeId !== String(req.user._id)) {
+      let notifTitle = 'HR Reviewed Your Work Report';
+      if (isUpdate) {
+        notifTitle = 'HR Updated Feedback on Work Report';
+      } else if (rawStatus === 'changes_requested') {
+        notifTitle = 'Changes Requested on Work Report';
+      }
+
+      const notifBody = message
+        ? message.slice(0, 120)
+        : 'Tap to view feedback and attached image(s).';
+
+      await sendNotification({
+        clientId: report.clientId || req.clientId,
+        recipient: targetEmployeeId,
+        sender: req.user._id,
+        title: notifTitle,
+        message: notifBody,
+        type: 'work_report_review',
+        link: `/work-report/${report._id}`,
+        extraData: {
+          reportId: String(report._id),
+        },
+      });
+    }
+
+    const resolved = await resolveWorkReportAttachments(report);
+    return sendResponse(res, 200, true, 'Feedback sent successfully', resolved);
   } catch (error) {
     next(error);
   }

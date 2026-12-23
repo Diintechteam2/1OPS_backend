@@ -147,6 +147,73 @@ const resolveAttendanceSelfies = async (attDoc) => {
   return obj;
 };
 
+/**
+ * Normalize an attachment array (supports new object format and legacy string entries)
+ * and generate fresh 1-hour presigned URLs for every item.
+ */
+const resolveAttachmentList = async (attachments = []) => {
+  if (!Array.isArray(attachments) || attachments.length === 0) return [];
+
+  return Promise.all(
+    attachments.map(async (item) => {
+      if (typeof item === 'string') {
+        const url = await getInlineUrlFromR2(item).catch(() => '');
+        return {
+          key: item,
+          url,
+          fileName: item.split('/').pop() || 'attachment',
+          mimeType: 'image/jpeg',
+          size: 0,
+        };
+      }
+
+      if (!item || !item.key) return null;
+      const plain = typeof item.toObject === 'function' ? item.toObject() : { ...item };
+      const url = await getInlineUrlFromR2(plain.key).catch(() => '');
+      return {
+        ...plain,
+        url,
+      };
+    })
+  ).then((items) => items.filter(Boolean));
+};
+
+/**
+ * Resolve presigned URLs on both `attachments` and `hrReview.attachments` of a WorkReport document.
+ */
+const resolveWorkReportAttachments = async (reportDoc) => {
+  if (!reportDoc) return reportDoc;
+  const obj = typeof reportDoc.toObject === 'function' ? reportDoc.toObject() : { ...reportDoc };
+
+  obj.attachments = await resolveAttachmentList(obj.attachments || []);
+
+  if (obj.hrReview) {
+    obj.hrReview = {
+      ...obj.hrReview,
+      attachments: await resolveAttachmentList(obj.hrReview.attachments || []),
+    };
+  }
+
+  return obj;
+};
+
+/**
+ * Extract all R2 object keys stored in a WorkReport (employee attachments + HR review attachments).
+ */
+const extractWorkReportR2Keys = (reportDoc) => {
+  if (!reportDoc) return [];
+  const keys = [];
+  const pushKey = (item) => {
+    if (typeof item === 'string' && item) keys.push(item);
+    else if (item && item.key) keys.push(item.key);
+  };
+  (reportDoc.attachments || []).forEach(pushKey);
+  if (reportDoc.hrReview && Array.isArray(reportDoc.hrReview.attachments)) {
+    reportDoc.hrReview.attachments.forEach(pushKey);
+  }
+  return keys;
+};
+
 module.exports = {
   isR2Configured,
   uploadToR2,
@@ -155,4 +222,6 @@ module.exports = {
   deleteFromR2,
   resolveUserProfilePhoto,
   resolveAttendanceSelfies,
+  resolveWorkReportAttachments,
+  extractWorkReportR2Keys,
 };

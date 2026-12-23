@@ -2,18 +2,76 @@ const WorkReport = require('../models/WorkReport');
 const { getTodayString } = require('../utils/dateHelpers');
 const sendResponse = require('../utils/sendResponse');
 const { normalizeDepartment } = require('../utils/departmentConfig');
+const { detectImageMimeType } = require('../middleware/imageUpload');
+const {
+  uploadToR2,
+  deleteFromR2,
+  resolveWorkReportAttachments,
+} = require('../utils/r2Helper');
+
+const parseJsonArrayOrObject = (value, fallback, fieldName) => {
+  if (value === undefined || value === null || value === '') return { value: fallback };
+  if (typeof value !== 'string') return { value };
+  try {
+    return { value: JSON.parse(value) };
+  } catch (_) {
+    return { error: `Invalid JSON format for '${fieldName}'.` };
+  }
+};
+
+const getAttachmentKey = (item) => {
+  if (!item) return '';
+  if (typeof item === 'string') return item;
+  return item.key || '';
+};
+
+const validateAndUploadReportImages = async (files = [], clientId, userId, dateStr) => {
+  if (!Array.isArray(files) || files.length === 0) return { uploaded: [] };
+
+  const validated = [];
+  for (const file of files) {
+    const detectedMime = detectImageMimeType(file.buffer);
+    if (!detectedMime) {
+      return { error: `Invalid image file '${file.originalname || 'attachment'}'. Only genuine JPEG, PNG, and WebP images are allowed.` };
+    }
+    const ext = detectedMime === 'image/png' ? 'png' : detectedMime === 'image/webp' ? 'webp' : 'jpg';
+    const rand = Math.random().toString(36).slice(2, 8);
+    const key = `work-reports/${clientId}/${userId}/${dateStr}/${Date.now()}-${rand}.${ext}`;
+    validated.push({ file, detectedMime, key });
+  }
+
+  const uploaded = [];
+  for (const item of validated) {
+    await uploadToR2(item.file.buffer, item.key, item.detectedMime);
+    uploaded.push({
+      key: item.key,
+      fileName: item.file.originalname || item.key.split('/').pop(),
+      mimeType: item.detectedMime,
+      size: item.file.size || item.file.buffer.length,
+      uploadedAt: new Date(),
+    });
+  }
+
+  return { uploaded };
+};
 
 // Shared helper to validate and normalize role/department-specific work report payloads
 const prepareReportPayload = (body, user, dateStr) => {
   const {
     title = '',
     details = '',
-    tags = [],
     priority = 2,
-    attachments = [],
     departmentType,
-    metrics = {},
   } = body;
+
+  const parsedTags = parseJsonArrayOrObject(body.tags, [], 'tags');
+  if (parsedTags.error) return { error: parsedTags.error };
+
+  const parsedMetrics = parseJsonArrayOrObject(body.metrics, {}, 'metrics');
+  if (parsedMetrics.error) return { error: parsedMetrics.error };
+
+  const tags = Array.isArray(parsedTags.value) ? parsedTags.value : [];
+  const metrics = parsedMetrics.value && typeof parsedMetrics.value === 'object' ? parsedMetrics.value : {};
 
   const effectiveDept = departmentType || normalizeDepartment(user?.department);
   const cleanTitle = String(title || '').trim();
@@ -37,9 +95,8 @@ const prepareReportPayload = (body, user, dateStr) => {
         details:
           cleanDetails ||
           `Total Calls: ${callsCount} | Answered: ${answeredCount} | No Response: ${noResponseCount} | Not Connected: ${notConnectedCount} | Interested: ${interestedCount}`,
-        tags: Array.isArray(tags) ? tags : [],
+        tags,
         priority: Number(priority) || 2,
-        attachments: Array.isArray(attachments) ? attachments : [],
         departmentType: 'sales',
         metrics: {
           callsCount,
@@ -71,9 +128,8 @@ const prepareReportPayload = (body, user, dateStr) => {
         details:
           cleanDetails ||
           `Videos Edited: ${videosCount}${clientName ? ` | Client: ${clientName}` : ''} | Status: ${videoStatus}${deliverableLink ? ` | Link: ${deliverableLink}` : ''}`,
-        tags: Array.isArray(tags) ? tags : [],
+        tags,
         priority: Number(priority) || 2,
-        attachments: Array.isArray(attachments) ? attachments : [],
         departmentType: 'video_editing',
         metrics: {
           videosCount,
@@ -94,16 +150,15 @@ const prepareReportPayload = (body, user, dateStr) => {
     data: {
       title: cleanTitle,
       details: cleanDetails,
-      tags: Array.isArray(tags) ? tags : [],
+      tags,
       priority: Number(priority) || 2,
-      attachments: Array.isArray(attachments) ? attachments : [],
       departmentType: effectiveDept,
       metrics,
     },
   };
 };
 
-// Submit daily work report
+// Submit daily work report (supports JSON and multipart/form-data with up to 5 images)
 exports.submitReport = async (req, res, next) => {
   try {
     const todayStr = getTodayString();
@@ -112,7 +167,6 @@ exports.submitReport = async (req, res, next) => {
       return sendResponse(res, 400, false, error);
     }
 
-    // Check if report already exists for today
     const existingReport = await WorkReport.findOne({ userId: req.user._id, clientId: req.clientId, date: todayStr });
     if (existingReport) {
       return res.status(409).json({
@@ -122,14 +176,32 @@ exports.submitReport = async (req, res, next) => {
       });
     }
 
+    const files = Array.isArray(req.files) ? req.files : [];
+    if (files.length > 5) {
+      return sendResponse(res, 400, false, 'Maximum 5 images are allowed per work report.');
+    }
+
+    let attachments = [];
+    if (files.length > 0) {
+      const uploadRes = await validateAndUploadReportImages(files, req.clientId, req.user._id, todayStr);
+      if (uploadRes.error) {
+        return sendResponse(res, 400, false, uploadRes.error);
+      }
+      attachments = uploadRes.uploaded;
+    } else if (Array.isArray(req.body.attachments)) {
+      attachments = req.body.attachments;
+    }
+
     const report = await WorkReport.create({
       userId: req.user._id,
       clientId: req.clientId,
       date: todayStr,
       ...data,
+      attachments,
     });
 
-    return sendResponse(res, 201, true, 'Work report submitted successfully', report);
+    const resolved = await resolveWorkReportAttachments(report);
+    return sendResponse(res, 201, true, 'Work report submitted successfully', resolved);
   } catch (error) {
     next(error);
   }
@@ -144,12 +216,15 @@ exports.getMyReports = async (req, res, next) => {
 
     const total = await WorkReport.countDocuments({ userId: req.user._id, clientId: req.clientId });
     const reports = await WorkReport.find({ userId: req.user._id, clientId: req.clientId })
+      .populate('hrReview.reviewedBy', 'name role designation')
       .sort({ date: -1 })
       .skip(skip)
       .limit(limit);
 
+    const resolvedReports = await Promise.all(reports.map(resolveWorkReportAttachments));
+
     return sendResponse(res, 200, true, 'Work reports history fetched', {
-      reports,
+      reports: resolvedReports,
       pagination: {
         total,
         page,
@@ -166,38 +241,58 @@ exports.getMyReports = async (req, res, next) => {
 exports.checkTodayReportStatus = async (req, res, next) => {
   try {
     const todayStr = getTodayString();
-    const report = await WorkReport.findOne({ userId: req.user._id, clientId: req.clientId, date: todayStr });
+    const report = await WorkReport.findOne({ userId: req.user._id, clientId: req.clientId, date: todayStr })
+      .populate('hrReview.reviewedBy', 'name role designation');
+
+    const resolvedReport = report ? await resolveWorkReportAttachments(report) : null;
 
     return sendResponse(res, 200, true, 'Today report status checked', {
-      submitted: !!report,
-      report: report || null,
+      submitted: !!resolvedReport,
+      report: resolvedReport,
     });
   } catch (error) {
     next(error);
   }
 };
 
-// Get a single report details by ID
+// Get a single report details by ID (owner OR HR/Admin within same client)
 exports.getReportById = async (req, res, next) => {
   try {
     const { id } = req.params;
-    const report = await WorkReport.findOne({ _id: id, userId: req.user._id, clientId: req.clientId });
+    const report = await WorkReport.findOne({ _id: id, clientId: req.clientId })
+      .populate('userId', 'name email employeeId department designation')
+      .populate('hrReview.reviewedBy', 'name role designation');
+
     if (!report) {
-      return sendResponse(res, 404, false, 'Work report not found or unauthorized.');
+      return sendResponse(res, 404, false, 'Work report not found.');
     }
-    return sendResponse(res, 200, true, 'Work report fetched successfully', report);
+
+    const ownerId = report.userId?._id ? String(report.userId._id) : String(report.userId);
+    const isOwner = ownerId === String(req.user._id);
+    const isHrOrAdmin = req.user.role === 'hr' || req.user.role === 'admin';
+
+    if (!isOwner && !isHrOrAdmin) {
+      return sendResponse(res, 403, false, 'Access denied. You cannot view this work report.');
+    }
+
+    const resolved = await resolveWorkReportAttachments(report);
+    return sendResponse(res, 200, true, 'Work report fetched successfully', resolved);
   } catch (error) {
     next(error);
   }
 };
 
-// Update a work report
+// Update a work report (owner only; supports retainedAttachments + new multipart image uploads)
 exports.updateReport = async (req, res, next) => {
   try {
     const { id } = req.params;
-    const report = await WorkReport.findOne({ _id: id, userId: req.user._id, clientId: req.clientId });
+    const report = await WorkReport.findOne({ _id: id, clientId: req.clientId });
     if (!report) {
-      return sendResponse(res, 404, false, 'Work report not found or unauthorized.');
+      return sendResponse(res, 404, false, 'Work report not found.');
+    }
+
+    if (String(report.userId) !== String(req.user._id)) {
+      return sendResponse(res, 403, false, 'Access denied. Only the report owner can update it.');
     }
 
     const { data, error } = prepareReportPayload(req.body, req.user, report.date);
@@ -205,17 +300,60 @@ exports.updateReport = async (req, res, next) => {
       return sendResponse(res, 400, false, error);
     }
 
+    const existingAttachments = Array.isArray(report.attachments) ? report.attachments : [];
+    const files = Array.isArray(req.files) ? req.files : [];
+
+    let keptAttachments = existingAttachments;
+    let droppedKeys = [];
+
+    if (req.body.retainedAttachments !== undefined) {
+      const parsedRetained = parseJsonArrayOrObject(req.body.retainedAttachments, [], 'retainedAttachments');
+      if (parsedRetained.error || !Array.isArray(parsedRetained.value)) {
+        return sendResponse(res, 400, false, parsedRetained.error || "'retainedAttachments' must be an array of keys.");
+      }
+
+      const retainedSet = new Set(parsedRetained.value.map(String));
+      keptAttachments = [];
+      existingAttachments.forEach((att) => {
+        const key = getAttachmentKey(att);
+        if (key && retainedSet.has(key)) {
+          keptAttachments.push(att);
+        } else if (key) {
+          droppedKeys.push(key);
+        }
+      });
+    }
+
+    if (keptAttachments.length + files.length > 5) {
+      return sendResponse(res, 400, false, 'Maximum 5 images are allowed per work report.');
+    }
+
+    let newlyUploaded = [];
+    if (files.length > 0) {
+      const uploadRes = await validateAndUploadReportImages(files, req.clientId, req.user._id, report.date);
+      if (uploadRes.error) {
+        return sendResponse(res, 400, false, uploadRes.error);
+      }
+      newlyUploaded = uploadRes.uploaded;
+    }
+
+    if (droppedKeys.length > 0) {
+      await Promise.allSettled(droppedKeys.map((key) => deleteFromR2(key)));
+    }
+
     report.title = data.title;
     report.details = data.details;
     report.tags = data.tags;
     report.priority = data.priority;
-    report.attachments = data.attachments;
     report.departmentType = data.departmentType;
     report.metrics = data.metrics;
+    report.attachments = [...keptAttachments, ...newlyUploaded];
 
     await report.save();
+    await report.populate('hrReview.reviewedBy', 'name role designation');
 
-    return sendResponse(res, 200, true, 'Work report updated successfully', report);
+    const resolved = await resolveWorkReportAttachments(report);
+    return sendResponse(res, 200, true, 'Work report updated successfully', resolved);
   } catch (error) {
     next(error);
   }
