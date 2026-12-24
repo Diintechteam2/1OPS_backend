@@ -1,3 +1,4 @@
+const mongoose = require('mongoose');
 const Notification = require('../models/Notification');
 const User = require('../models/User');
 const sendResponse = require('../utils/sendResponse');
@@ -51,6 +52,48 @@ exports.markAllAsRead = async (req, res, next) => {
     );
 
     return sendResponse(res, 200, true, 'All notifications marked as read successfully.');
+  } catch (error) {
+    next(error);
+  }
+};
+
+// Delete a single notification (strictly scoped to authenticated user & client tenant)
+exports.deleteNotification = async (req, res, next) => {
+  try {
+    const { id } = req.params;
+    if (!mongoose.Types.ObjectId.isValid(id)) {
+      return sendResponse(res, 400, false, 'Invalid notification ID format.');
+    }
+
+    const deleted = await Notification.findOneAndDelete({
+      _id: id,
+      clientId: req.clientId,
+      recipient: req.user._id,
+    });
+
+    if (!deleted) {
+      return sendResponse(res, 404, false, 'Notification not found.');
+    }
+
+    return sendResponse(res, 200, true, 'Notification deleted successfully', {
+      _id: String(deleted._id),
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+// Clear all notifications for the logged-in user & client tenant
+exports.clearAllNotifications = async (req, res, next) => {
+  try {
+    const result = await Notification.deleteMany({
+      clientId: req.clientId,
+      recipient: req.user._id,
+    });
+
+    return sendResponse(res, 200, true, 'All notifications cleared successfully', {
+      deletedCount: result.deletedCount || 0,
+    });
   } catch (error) {
     next(error);
   }
