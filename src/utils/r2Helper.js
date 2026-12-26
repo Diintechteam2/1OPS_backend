@@ -214,9 +214,30 @@ const extractWorkReportR2Keys = (reportDoc) => {
   return keys;
 };
 
+/**
+ * Generate a short-lived presigned PUT URL for direct-to-R2 uploads (e.g., training videos).
+ * @param {string} fileKey - R2 object key
+ * @param {string} mimeType - Content-Type header expected on PUT
+ * @param {number} expirySeconds - TTL in seconds (default 900 = 15 min)
+ */
+const getUploadUrlFromR2 = async (fileKey, mimeType, expirySeconds = 900) => {
+  if (!s3Client) {
+    throw new Error('R2 Client is not configured. Check env credentials.');
+  }
+
+  const command = new PutObjectCommand({
+    Bucket: R2_BUCKET_NAME,
+    Key: fileKey,
+    ContentType: mimeType,
+  });
+
+  return await getSignedUrl(s3Client, command, { expiresIn: expirySeconds });
+};
+
 module.exports = {
   isR2Configured,
   uploadToR2,
+  getUploadUrlFromR2,
   getPresignedUrlFromR2,
   getInlineUrlFromR2,
   deleteFromR2,

@@ -14,6 +14,7 @@ const BASE_MODULES = [
   'corrections',
   'policies',
   'feedback',
+  'training',
 ];
 
 const normalizeDepartment = (rawDepartment = '') => {

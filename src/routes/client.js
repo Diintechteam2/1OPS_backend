@@ -5,6 +5,7 @@ const adminOnlyMiddleware = require('../middleware/adminOnly');
 const clientSlugVerification = require('../middleware/clientSlugVerification');
 const leavePolicyController = require('../controllers/leavePolicyController');
 const leadController = require('../controllers/leadController');
+const trainingController = require('../controllers/trainingController');
 const { profilePhotoUpload, workReportImageUpload } = require('../middleware/imageUpload');
 const router = express.Router({ mergeParams: true });
 
@@ -76,6 +77,14 @@ router.get('/policy', clientController.getPolicies);
 router.post('/policy', clientController.createPolicy);
 router.put('/policy/:id', clientController.updatePolicy);
 router.delete('/policy/:id', clientController.deletePolicy);
+
+// Training Videos (Admin/HR Management)
+router.post('/trainings/upload-url', trainingController.createUploadUrl);
+router.post('/trainings', trainingController.createTraining);
+router.get('/trainings', trainingController.getAllTrainings);
+router.put('/trainings/:id', trainingController.updateTraining);
+router.delete('/trainings/:id', trainingController.deleteTraining);
+router.get('/trainings/:id/progress', trainingController.getTrainingProgressReport);
 
 // Admin Dashboard Summary Stats
 router.get('/dashboard', clientController.getAdminStats);

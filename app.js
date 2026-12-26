@@ -27,6 +27,7 @@ const taskRoutes = require('./src/routes/task');
 const notificationRoutes = require('./src/routes/notification');
 const projectRoutes = require('./src/routes/project');
 const leadRoutes = require('./src/routes/lead');
+const trainingRoutes = require('./src/routes/training');
 
 const app = express();
 
@@ -81,6 +82,7 @@ app.use('/api/:clientSlug/tasks', taskRoutes);
 app.use('/api/:clientSlug/notifications', notificationRoutes);
 app.use('/api/:clientSlug/projects', projectRoutes);
 app.use('/api/:clientSlug/leads', leadRoutes);
+app.use('/api/:clientSlug/trainings', trainingRoutes);
 
 // Fallback error routes
 app.use('*', (req, res) => {
