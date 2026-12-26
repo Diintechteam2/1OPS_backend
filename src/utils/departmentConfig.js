@@ -19,17 +19,22 @@ const BASE_MODULES = [
 
 const normalizeDepartment = (rawDepartment = '') => {
   const val = String(rawDepartment || '').trim().toLowerCase();
-  if (!val) return 'hr_operations';
+  if (!val) return '';
 
+  if (val === 'all' || val === 'all departments') {
+    return 'all';
+  }
+
+  // Check Video Editing, Sales, and HR/Operations BEFORE Engineering
   if (
-    val === 'engineering' ||
-    val.includes('engineer') ||
-    val.includes('tech') ||
-    val.includes('it') ||
-    val.includes('dev') ||
-    val.includes('software')
+    val === 'video_editing' ||
+    val.includes('video') ||
+    val.includes('editor') ||
+    val.includes('editing') ||
+    val.includes('creative') ||
+    val.includes('media')
   ) {
-    return 'engineering';
+    return 'video_editing';
   }
 
   if (
@@ -38,24 +43,14 @@ const normalizeDepartment = (rawDepartment = '') => {
     val.includes('calling') ||
     val.includes('lead') ||
     val.includes('tele') ||
-    val.includes('bd')
+    /\bbd\b/.test(val)
   ) {
     return 'sales';
   }
 
   if (
-    val === 'video_editing' ||
-    val.includes('video') ||
-    val.includes('editor') ||
-    val.includes('creative') ||
-    val.includes('media')
-  ) {
-    return 'video_editing';
-  }
-
-  if (
     val === 'hr_operations' ||
-    val.includes('hr') ||
+    /\bhr\b/.test(val) ||
     val.includes('human') ||
     val.includes('operation') ||
     val.includes('admin')
@@ -63,7 +58,19 @@ const normalizeDepartment = (rawDepartment = '') => {
     return 'hr_operations';
   }
 
-  return 'hr_operations';
+  if (
+    val === 'engineering' ||
+    val.includes('engineer') ||
+    val.includes('tech') ||
+    /\bit\b/.test(val) ||
+    /\bdev\b/.test(val) ||
+    val.includes('developer') ||
+    val.includes('software')
+  ) {
+    return 'engineering';
+  }
+
+  return val.replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
 };
 
 const getDefaultModulesForDepartment = (deptKey, role = 'employee') => {
